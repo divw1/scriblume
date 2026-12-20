@@ -1,0 +1,86 @@
+name: Release
+
+# Pushing a version tag (v0.1.0, v0.1.0-rc.1, ...) builds the installers and attaches them to a draft
+# GitHub Release. Publishing the draft is a manual step.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the tag matches the app version
+        run: |
+          version="$(jq -r .version app/src-tauri/tauri.conf.json)"
+          [[ "$TAG" == "v$version" || "$TAG" == "v$version-"* ]] || { echo "tag $TAG does not match version $version" >&2; exit 1; }
+
+      - name: Create the draft release
+        run: |
+          # a suffixed tag (v0.1.0-rc.1) is a pre-release, so it never becomes the "latest" download
+          [[ "$TAG" == *-* ]] && prerelease=--prerelease || prerelease=
+          gh release create "$TAG" --draft --verify-tag --generate-notes --title "Scriblume ${TAG#v}" $prerelease
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            bundle: dmg
+            file: "*.dmg"
+          - os: windows-latest
+            target: windows-x64
+            bundle: nsis
+            file: "*-setup.exe"
+          - os: ubuntu-22.04
+            target: linux-x64
+            bundle: appimage
+            file: "*.AppImage"
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: app/src-tauri
+
+      - name: Fetch llama.cpp and pdfium
+        run: scripts/fetch-deps.sh ${{ matrix.target }}
+
+      - run: npm ci
+
+      - name: Build the installer
+        run: npx tauri build --bundles ${{ matrix.bundle }}
+
+      - name: Attach it to the draft release
+        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}/${{ matrix.file }}

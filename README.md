@@ -1,0 +1,127 @@
+# Scriblume
+
+Turn handwritten PDFs into Markdown on your own computer. Export your notes from a writing tablet, or any other app
+that saves digital handwriting as PDF, drop them into Scriblume, and get text you can search, edit and keep in
+Obsidian. Nothing leaves your machine.
+
+## Download
+
+Get the installer for your system from the [latest release](https://github.com/divw1/scriblume/releases/latest):
+
+| System | File | Status |
+|---|---|---|
+| macOS 13.3 or later, Apple Silicon (M1 or newer) | `Scriblume_<version>_aarch64.dmg` | Tested |
+| Windows 10 or 11, 64-bit | `Scriblume_<version>_x64-setup.exe` | Beta |
+| Linux, 64-bit (Ubuntu 22.04 or similar) | `Scriblume_<version>_amd64.AppImage` | Beta |
+
+**System requirements:**
+
+- **Memory:** 8 GB RAM for the Light model, 16 GB for the Standard model. The app recommends one on first run.
+- **Disk:** about 100 MB for the app, plus 1.4 GB (Light) or 5.8 GB (Standard) for the model.
+- **GPU:** Apple Silicon on macOS. On Windows and Linux, a GPU with up-to-date Vulkan drivers; without one the app
+  falls back to the CPU, which is much slower.
+
+### First launch
+
+The app isn't signed with an Apple or Microsoft developer certificate, so the first launch shows a warning. This is
+expected for a free open-source app; you only have to do it once.
+
+**macOS:**
+
+1. Open the `.dmg` and drag Scriblume into Applications.
+2. Double-click Scriblume. macOS says it can't verify the app: click **Done**.
+3. Open **System Settings → Privacy & Security**, scroll down to the message about Scriblume and click
+   **Open Anyway**. Confirm with your password or Touch ID.
+
+On macOS 13 and 14 you can instead right-click (or Control-click) Scriblume in Applications, choose **Open**, then
+**Open** again.
+
+**Windows:** run the installer. If SmartScreen says "Windows protected your PC", click **More info**, then
+**Run anyway**.
+
+**Linux:** make the AppImage executable and run it:
+
+```bash
+chmod +x Scriblume_*.AppImage
+./Scriblume_*.AppImage
+```
+
+If it complains about FUSE, install it with `sudo apt install libfuse2` (Ubuntu 22.04) or
+`sudo apt install libfuse2t64` (Ubuntu 24.04).
+
+## Using Scriblume
+
+1. **Pick a model.** On first run the app suggests one for your computer and downloads it:
+   - **Standard** (Qwen3-VL 8B): the most accurate. Needs 16 GB of RAM; about 30 seconds per page.
+   - **Light** (GLM-OCR): about three times faster and fits in 8 GB, but makes more mistakes.
+
+   Already running [Ollama](https://ollama.com) with `qwen3-vl:8b-instruct` or `glm-ocr`? The app offers to use it
+   instead, with no download.
+2. **Add PDFs.** Drop them on the window or click **Add files…**. They're processed one after another; you can quit
+   at any time and the app picks up where it left off.
+3. **Review.** Check each page next to its image and fix what the model got wrong. Saving updates the output file.
+
+The output goes next to each PDF, or to a folder you choose. In **Settings** you can switch models, choose plain
+text instead of Markdown, and turn the frontmatter off.
+
+### Output
+
+A Markdown file with YAML frontmatter, ready for Obsidian:
+
+```markdown
+---
+title: "Meeting notes"
+source: "Meeting notes.pdf"
+created: 2026-12-20
+tags: [handwritten, ocr]
+ocr_method: "Qwen3-VL 8B Instruct"
+---
+
+# Meeting notes
+
+## Page 1
+
+…
+```
+
+Single-page PDFs have no page headings. A page the model couldn't read gets a `<!-- page N: OCR failed -->` marker
+that you can fill in during review.
+
+### Tips for good results
+
+- **Write in print.** Print handwriting comes out nearly perfect. Cursive works, but the models swap similar-looking
+  words (for example "team" → "stream"), and no setting fixes that.
+- **Use the normal PDF export.** Vector export gives the same results with much bigger files.
+
+## Building from source
+
+You need [Rust](https://rustup.rs) and [Node.js](https://nodejs.org). Then:
+
+```bash
+git clone https://github.com/divw1/scriblume
+cd scriblume/app
+scripts/fetch-deps.sh macos-arm64   # or windows-x64 / linux-x64: downloads llama.cpp and pdfium
+npm install
+npm run tauri dev
+```
+
+On Linux you also need the WebKitGTK development packages; see `.github/workflows/ci.yml` for the list.
+
+Checks, as run in CI:
+
+```bash
+cd app && npm run check
+cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+`tools/eval_models.py` compares models and render sizes against hand-corrected pages; see the comment at its top.
+
+## Acknowledgements
+
+Scriblume is built with [Tauri](https://tauri.app) and [Svelte](https://svelte.dev), and bundles
+[llama.cpp](https://github.com/ggml-org/llama.cpp) to run the models and [PDFium](https://pdfium.googlesource.com/pdfium/)
+(builds by [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)) to read PDFs. The models are
+[Qwen3-VL 8B Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) by the Qwen team at Alibaba and
+[GLM-OCR](https://huggingface.co/ggml-org/GLM-OCR-GGUF) by Z.ai. Each is under its own license.
+
+Scriblume itself is [MIT licensed](LICENSE).

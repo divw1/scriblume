@@ -1,0 +1,46 @@
+[package]
+name = "scriblume"
+version = "0.1.0"
+description = "Handwritten PDFs to Markdown, locally"
+license = "MIT"
+edition = "2024"
+
+[lib]
+name = "scriblume_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
+# pdfium_8179 is the newest API pdfium-render knows; the bundled library is chromium/8206 (see scripts/fetch-deps.sh)
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_8179", "image_latest", "thread_safe"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+thiserror = "2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "system-proxy", "json"] }
+tokio = { version = "1.54.2", features = ["fs", "io-util", "rt", "sync", "time"] }
+sha2 = "0.11.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+futures-util = "0.3.34"
+fs4 = "1.1.1"
+base64 = "0.23.1"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6.5"

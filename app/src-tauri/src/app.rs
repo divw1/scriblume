@@ -1,0 +1,656 @@
+//! The app's state behind the Tauri commands: settings, the job store, and the engine (the
+//! running OCR backend with its job worker). `commands.rs` only converts types and calls these.
+//!
+//! The engine starts once setup has finished: after a passing self-test, or on later launches
+//! when the UI calls [`App::start_backend`]. Jobs can be added before that; the worker picks
+//! them up when it starts.
+
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::Serialize;
+
+use crate::backend::{self, Api, BackendError, Detection, ManagedServer, ServerConfig};
+use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Worker};
+use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
+use crate::pdf::{PdfError, Renderer};
+use crate::postprocess::merge_lines;
+use crate::settings::{Backend, Settings, SettingsError};
+
+/// Where the app keeps its files.
+pub struct Paths {
+    /// `settings.json`, `jobs/`, `models/` and the server's PID file.
+    pub data_dir: PathBuf,
+    /// The bundled `llama/`, `pdfium/` and `sample.pdf`.
+    pub resource_dir: PathBuf,
+    /// The log Settings opens: llama-server's output and the app's errors.
+    pub log_file: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("setup has not finished")]
+    NotSetUp,
+    #[error("the model is not running")]
+    NotRunning,
+    #[error("the {} model is not downloaded", .0.info().model)]
+    NotDownloaded(Tier),
+    #[error("the output file is not written yet")]
+    NoOutput,
+    #[error("the self-test read no text from the sample page")]
+    NoText,
+    #[error("could not access {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error(transparent)]
+    Pdf(#[from] PdfError),
+    #[error(transparent)]
+    Job(#[from] JobError),
+}
+
+type Result<T, E = AppError> = std::result::Result<T, E>;
+
+/// What the setup wizard shows.
+#[derive(Debug, Serialize)]
+pub struct SetupState {
+    /// The backend that passed its self-test, or `None` until setup has finished.
+    pub backend: Option<Backend>,
+    pub ollama: Detection,
+    /// `None` if the machine's RAM can't be read.
+    pub recommendation: Option<Recommendation>,
+    pub tiers: Vec<TierState>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TierState {
+    pub tier: Tier,
+    pub model: &'static str,
+    /// Both files together.
+    pub download_bytes: u64,
+    pub min_ram_gb: u64,
+    pub secs_per_page: u32,
+    pub installed: bool,
+}
+
+/// The running backend and the worker using it. Fields drop in order: the worker stops before
+/// the server.
+struct Engine {
+    backend: Backend,
+    worker: Worker,
+    _server: Option<ManagedServer>,
+}
+
+pub struct App {
+    paths: Paths,
+    ollama_url: String,
+    settings: Mutex<Settings>,
+    store: Arc<JobStore>,
+    notify: Arc<Notify>,
+    engine: Mutex<Option<Engine>>,
+    /// Held while a backend starts or the backend setting changes, so two starts can't run
+    /// two servers and a start can't bring back a backend just switched away from.
+    starting: tokio::sync::Mutex<()>,
+    /// Held during a download, so two can't write the same files.
+    downloading: tokio::sync::Mutex<()>,
+}
+
+impl App {
+    /// Loads the settings. A settings file that can't be read is renamed to
+    /// `settings.json.bad` and setup starts over, rather than the app refusing to start.
+    /// `notify` gets every job change from the worker.
+    pub fn new(paths: Paths, ollama_url: impl Into<String>, notify: Arc<Notify>) -> Result<Self> {
+        for dir in [Some(paths.data_dir.as_path()), paths.log_file.parent()]
+            .into_iter()
+            .flatten()
+        {
+            fs::create_dir_all(dir).map_err(io_error(dir))?;
+        }
+        let settings = match Settings::load(&paths.data_dir) {
+            Err(SettingsError::Parse { path, .. }) => {
+                let bad = path.with_extension("json.bad");
+                fs::rename(&path, &bad).map_err(io_error(&path))?;
+                Settings::default()
+            }
+            loaded => loaded?,
+        };
+        Ok(Self {
+            settings: Mutex::new(settings),
+            store: Arc::new(JobStore::new(paths.data_dir.join("jobs"))),
+            paths,
+            ollama_url: ollama_url.into(),
+            notify,
+            engine: Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
+            downloading: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    // Setup
+
+    pub async fn setup_state(&self) -> SetupState {
+        let models_dir = self.models_dir();
+        SetupState {
+            backend: self.settings().backend,
+            ollama: backend::detect_ollama(&self.ollama_url).await,
+            recommendation: models::total_ram().map(models::recommend),
+            tiers: models::CATALOGUE
+                .iter()
+                .map(|info| TierState {
+                    tier: info.tier,
+                    model: info.model,
+                    download_bytes: info.files.iter().map(|f| f.size).sum(),
+                    min_ram_gb: info.min_ram_gb,
+                    secs_per_page: info.secs_per_page,
+                    installed: models::is_installed(info.tier, &models_dir),
+                })
+                .collect(),
+        }
+    }
+
+    /// Downloads the tier's model. `progress` is called at most once per percent. A second call
+    /// waits for the first, then finds the files in place.
+    pub async fn download(&self, tier: Tier, mut progress: impl FnMut(Progress)) -> Result<()> {
+        let _downloading = self.downloading.lock().await;
+        let mut last_percent = None;
+        models::download(tier, &self.models_dir(), |p| {
+            let percent = p.done * 100 / p.total.max(1);
+            if last_percent != Some(percent) {
+                last_percent = Some(percent);
+                progress(p);
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Starts `backend` in place of the running one and reads the bundled sample page with it.
+    /// If that gives text, the backend is saved as the one to use and starts working the queue.
+    /// Returns the text read. On failure the saved backend, if any, is started again.
+    pub async fn self_test(&self, backend: Backend) -> Result<String> {
+        let _starting = self.starting.lock().await;
+        // Stopped first: two models at once may not fit in memory.
+        self.stop_backend();
+        let result = self.try_backend(backend).await;
+        if result.is_err()
+            && let Some(saved) = self.settings().backend
+        {
+            // Its own error, if any, shows on the next `start_backend`.
+            let _ = self.start_and_run(saved).await;
+        }
+        result
+    }
+
+    /// Starts the saved backend, unless it is running already.
+    pub async fn start_backend(&self) -> Result<()> {
+        let _starting = self.starting.lock().await;
+        let backend = self.settings().backend.ok_or(AppError::NotSetUp)?;
+        if self.engine().as_ref().is_some_and(|e| e.backend == backend) {
+            return Ok(());
+        }
+        self.start_and_run(backend).await
+    }
+
+    /// Stops the worker and the managed server, if running. Jobs resume on the next start.
+    pub fn stop_backend(&self) {
+        // Taken out first, so the server isn't stopped under the lock.
+        let engine = self.engine().take();
+        drop(engine);
+    }
+
+    /// The self-test: start, read the sample, then run and save the backend.
+    async fn try_backend(&self, backend: Backend) -> Result<String> {
+        let (server, ocr) = self.start(&backend).await?;
+
+        let sample = self.paths.resource_dir.join("sample.pdf");
+        let pdfium = self.pdfium_dir();
+        let render_px = render_px(&backend);
+        let png = tokio::task::spawn_blocking(move || {
+            Renderer::new(pdfium)?.render(sample, 0, render_px)
+        })
+        .await
+        .expect("rendering doesn't panic")?;
+        let text = merge_lines(&ocr.ocr_page(&png).await?);
+        if text.trim().is_empty() {
+            return Err(AppError::NoText);
+        }
+
+        // Saved only once it runs, so setup can't count as finished with nothing running.
+        self.run(backend.clone(), server, ocr)?;
+        let mut settings = self.settings();
+        settings.backend = Some(backend);
+        self.save_settings(settings)?;
+        Ok(text)
+    }
+
+    // Jobs
+
+    /// Creates a job for a PDF with the current settings. It is processed once the backend
+    /// runs.
+    pub fn add_file(&self, source: PathBuf) -> Result<Job> {
+        let settings = self.settings();
+        let backend = settings.backend.ok_or(AppError::NotSetUp)?;
+        let page_count = Renderer::new(self.pdfium_dir())?.page_count(&source)?;
+        let new = NewJob {
+            source,
+            output_dir: settings.output_dir,
+            format: settings.format,
+            frontmatter: settings.frontmatter,
+            model: model_name(&backend),
+            render_px: render_px(&backend),
+            created: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        };
+        let job = self.store.create(new, page_count)?;
+        // Without an engine, the worker queues the job when it starts.
+        if let Some(engine) = self.engine().as_ref() {
+            engine.worker.resume(&job.id)?;
+        }
+        Ok(job)
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<Job>> {
+        Ok(self.store.list()?)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Job> {
+        Ok(self.store.load(id)?)
+    }
+
+    /// The page image's path, or `None` until the page is rendered.
+    pub fn page_image(&self, id: &str, index: usize) -> Result<Option<PathBuf>> {
+        let path = self.store.page_image(id, index)?;
+        Ok(path.exists().then_some(path))
+    }
+
+    pub fn page_text(&self, id: &str, index: usize) -> Result<Option<String>> {
+        Ok(self.store.page_text(id, index)?)
+    }
+
+    pub fn save_page_edit(&self, id: &str, index: usize, text: &str, force: bool) -> Result<Job> {
+        Ok(self.store.save_page_edit(id, index, text, force)?)
+    }
+
+    pub fn remove_job(&self, id: &str) -> Result<()> {
+        Ok(self.store.remove(id)?)
+    }
+
+    /// The job's output file, once written, so the UI can open it.
+    pub fn output_file(&self, id: &str) -> Result<PathBuf> {
+        let job = self.store.load(id)?;
+        Ok(job.output.ok_or(AppError::NoOutput)?.path)
+    }
+
+    pub fn clear_finished(&self) -> Result<()> {
+        Ok(self.store.clear_finished()?)
+    }
+
+    pub fn resume_job(&self, id: &str) -> Result<()> {
+        let engine = self.engine();
+        let engine = engine.as_ref().ok_or(AppError::NotRunning)?;
+        Ok(engine.worker.resume(id)?)
+    }
+
+    // Settings
+
+    pub fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    /// Saves the settings. Changing the backend stops the running one; start the new one with
+    /// [`App::self_test`] or [`App::start_backend`].
+    pub async fn set_settings(&self, settings: Settings) -> Result<()> {
+        let _starting = self.starting.lock().await;
+        let backend_changed = settings.backend != self.settings().backend;
+        self.save_settings(settings)?;
+        if backend_changed {
+            self.stop_backend();
+        }
+        Ok(())
+    }
+
+    /// The log file, created if missing so it can be opened.
+    pub fn log_file(&self) -> Result<&Path> {
+        let path = &self.paths.log_file;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(io_error(path))?;
+        Ok(path)
+    }
+
+    // Internals
+
+    async fn start_and_run(&self, backend: Backend) -> Result<()> {
+        self.stop_backend();
+        let (server, ocr) = self.start(&backend).await?;
+        self.run(backend, server, ocr)
+    }
+
+    async fn start(&self, backend: &Backend) -> Result<(Option<ManagedServer>, backend::Backend)> {
+        match backend {
+            Backend::Managed(tier) => {
+                let models_dir = self.models_dir();
+                if !models::is_installed(*tier, &models_dir) {
+                    return Err(AppError::NotDownloaded(*tier));
+                }
+                let [model, mmproj] = &tier.info().files;
+                let server = ManagedServer::start(&ServerConfig {
+                    llama_dir: self.paths.resource_dir.join("llama"),
+                    model: model.path(&models_dir),
+                    mmproj: mmproj.path(&models_dir),
+                    log_file: self.paths.log_file.clone(),
+                    pid_file: self.paths.data_dir.join("llama-server.pid"),
+                })
+                .await?;
+                let ocr = server.backend().clone();
+                Ok((Some(server), ocr))
+            }
+            Backend::Ollama { model } => Ok((
+                None,
+                backend::Backend::new(Api::Ollama, &self.ollama_url, model),
+            )),
+        }
+    }
+
+    /// Starts the worker on a started backend.
+    fn run(
+        &self,
+        backend: Backend,
+        server: Option<ManagedServer>,
+        ocr: backend::Backend,
+    ) -> Result<()> {
+        let notify = self.notify.clone();
+        // Under the lock, so a job added meanwhile is either listed by the new worker or sees
+        // it and queues itself (twice is harmless: a finished job is skipped).
+        let mut engine = self.engine();
+        let worker = Worker::start(
+            self.store.clone(),
+            Renderer::new(self.pdfium_dir())?,
+            Arc::new(ocr),
+            Box::new(move |job| notify(job)),
+        )?;
+        *engine = Some(Engine {
+            backend,
+            worker,
+            _server: server,
+        });
+        Ok(())
+    }
+
+    fn save_settings(&self, settings: Settings) -> Result<()> {
+        let mut current = lock(&self.settings);
+        settings.save(&self.paths.data_dir)?;
+        *current = settings;
+        Ok(())
+    }
+
+    fn engine(&self) -> MutexGuard<'_, Option<Engine>> {
+        lock(&self.engine)
+    }
+
+    fn models_dir(&self) -> PathBuf {
+        self.paths.data_dir.join("models")
+    }
+
+    fn pdfium_dir(&self) -> PathBuf {
+        self.paths.resource_dir.join("pdfium")
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> AppError {
+    let path = path.to_owned();
+    move |source| AppError::Io { path, source }
+}
+
+/// The model's name, for the output's frontmatter.
+fn model_name(backend: &Backend) -> String {
+    match backend {
+        Backend::Managed(tier) => tier.info().model.to_owned(),
+        Backend::Ollama { model } => model.clone(),
+    }
+}
+
+/// Pages are rendered at the size the model was evaluated with. An Ollama model gets its
+/// tier's size: GLM-OCR is the Light model.
+fn render_px(backend: &Backend) -> u32 {
+    let tier = match backend {
+        Backend::Managed(tier) => *tier,
+        Backend::Ollama { model } if model.starts_with("glm-ocr") => Tier::Light,
+        Backend::Ollama { .. } => Tier::Standard,
+    };
+    tier.info().render_px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::jobs::PageState;
+
+    struct Env {
+        dir: tempfile::TempDir,
+        app: App,
+        updates: mpsc::UnboundedReceiver<Job>,
+        ollama: MockServer,
+    }
+
+    impl Env {
+        /// An app whose Ollama answers every page with `answer`.
+        async fn new(answer: &str) -> Self {
+            let ollama = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "message": { "content": answer } })),
+                )
+                .mount(&ollama)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            fs::copy(resources.join("sample.pdf"), dir.path().join("Notes.pdf")).unwrap();
+            let paths = Paths {
+                data_dir: dir.path().join("data"),
+                resource_dir: resources,
+                log_file: dir.path().join("logs/llama-server.log"),
+            };
+            let (tx, updates) = mpsc::unbounded_channel();
+            let notify = Arc::new(move |job: &Job| {
+                let _ = tx.send(job.clone());
+            });
+            let app = App::new(paths, ollama.uri(), notify).unwrap();
+            Self {
+                dir,
+                app,
+                updates,
+                ollama,
+            }
+        }
+
+        fn pdf(&self) -> PathBuf {
+            self.dir.path().join("Notes.pdf")
+        }
+
+        async fn finished(&mut self) -> Job {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let job = self.updates.recv().await.expect("worker stopped");
+                    if job.is_finished() {
+                        return job;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for the job")
+        }
+    }
+
+    fn ollama() -> Backend {
+        Backend::Ollama {
+            model: "qwen3-vl:8b-instruct".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passing_self_test_saves_the_backend_and_runs_jobs() {
+        let mut env = Env::new("Sample text.").await;
+        assert_eq!(env.app.self_test(ollama()).await.unwrap(), "Sample text.");
+        assert_eq!(env.app.settings().backend, Some(ollama()));
+        assert_eq!(
+            Settings::load(&env.app.paths.data_dir).unwrap().backend,
+            Some(ollama())
+        );
+
+        let job = env.app.add_file(env.pdf()).unwrap();
+        assert_eq!(job.render_px, 2048);
+        assert_eq!(job.model, "qwen3-vl:8b-instruct");
+        let job = env.finished().await;
+        assert!(job.pages.iter().all(|p| *p == PageState::Done));
+        assert!(env.app.page_image(&job.id, 0).unwrap().is_some());
+        assert_eq!(
+            env.app.page_text(&job.id, 1).unwrap().as_deref(),
+            Some("Sample text.")
+        );
+        assert_eq!(
+            env.app.output_file(&job.id).unwrap(),
+            env.dir.path().join("Notes.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_self_test_saves_nothing() {
+        let env = Env::new("   ").await;
+        assert!(matches!(
+            env.app.self_test(ollama()).await,
+            Err(AppError::NoText)
+        ));
+        env.ollama.reset().await; // now answers 404, as for a missing model
+        assert!(matches!(
+            env.app.self_test(ollama()).await,
+            Err(AppError::Backend(BackendError::Http { status: 404, .. }))
+        ));
+        assert_eq!(env.app.settings().backend, None);
+        assert!(matches!(
+            env.app.add_file(env.pdf()),
+            Err(AppError::NotSetUp)
+        ));
+    }
+
+    #[tokio::test]
+    async fn jobs_added_before_the_backend_starts_run_once_it_does() {
+        let mut env = Env::new("Text.").await;
+        env.app
+            .set_settings(Settings {
+                backend: Some(ollama()),
+                ..Settings::default()
+            })
+            .await
+            .unwrap();
+        let job = env.app.add_file(env.pdf()).unwrap();
+        assert!(matches!(
+            env.app.resume_job(&job.id),
+            Err(AppError::NotRunning)
+        ));
+        assert!(matches!(
+            env.app.output_file(&job.id),
+            Err(AppError::NoOutput)
+        ));
+
+        env.app.start_backend().await.unwrap();
+        assert_eq!(env.finished().await.id, job.id);
+    }
+
+    #[tokio::test]
+    async fn changing_the_backend_stops_the_running_one() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let job = env.app.add_file(env.pdf()).unwrap();
+        env.app.resume_job(&job.id).unwrap();
+
+        let glm = Backend::Ollama {
+            model: "glm-ocr".into(),
+        };
+        env.app
+            .set_settings(Settings {
+                backend: Some(glm),
+                ..env.app.settings()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.app.resume_job(&job.id),
+            Err(AppError::NotRunning)
+        ));
+        assert_eq!(env.app.add_file(env.pdf()).unwrap().render_px, 1536);
+    }
+
+    #[tokio::test]
+    async fn a_managed_backend_needs_its_model_downloaded() {
+        let env = Env::new("Text.").await;
+        assert!(matches!(
+            env.app.start_backend().await,
+            Err(AppError::NotSetUp)
+        ));
+        assert!(matches!(
+            env.app.self_test(Backend::Managed(Tier::Light)).await,
+            Err(AppError::NotDownloaded(Tier::Light))
+        ));
+        let state = env.app.setup_state().await;
+        assert!(state.tiers.iter().all(|t| !t.installed));
+        assert_eq!(state.backend, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_self_test_restarts_the_saved_backend() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        assert!(
+            env.app
+                .self_test(Backend::Managed(Tier::Light))
+                .await
+                .is_err()
+        );
+        let job = env.app.add_file(env.pdf()).unwrap();
+        env.app.resume_job(&job.id).unwrap(); // running again
+    }
+
+    #[test]
+    fn a_corrupt_settings_file_starts_setup_over() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), "{not json").unwrap();
+        let paths = Paths {
+            data_dir: dir.path().to_owned(),
+            resource_dir: dir.path().to_owned(),
+            log_file: dir.path().join("llama-server.log"),
+        };
+        let app = App::new(paths, "http://127.0.0.1:1", Arc::new(|_: &Job| {})).unwrap();
+        assert_eq!(app.settings(), Settings::default());
+        assert!(dir.path().join("settings.json.bad").exists());
+    }
+
+    #[tokio::test]
+    async fn the_log_file_is_created_on_open() {
+        let env = Env::new("Text.").await;
+        let log = env.app.log_file().unwrap();
+        assert!(log.exists());
+    }
+}

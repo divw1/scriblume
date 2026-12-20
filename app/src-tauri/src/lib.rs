@@ -1,0 +1,66 @@
+pub mod app;
+pub mod backend;
+pub mod commands;
+pub mod jobs;
+pub mod models;
+pub mod pdf;
+pub mod postprocess;
+pub mod settings;
+
+use std::sync::Arc;
+
+use tauri::{Emitter, Manager, RunEvent};
+
+use crate::app::{App, Paths};
+use crate::jobs::Job;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|tauri_app| {
+            let path = tauri_app.path();
+            let paths = Paths {
+                data_dir: path.app_data_dir()?,
+                resource_dir: path.resource_dir()?,
+                log_file: path.app_log_dir()?.join("app.log"),
+            };
+            let _ = commands::LOG_FILE.set(paths.log_file.clone());
+            let handle = tauri_app.handle().clone();
+            let notify = Arc::new(move |job: &Job| {
+                let _ = handle.emit(commands::JOB_UPDATED, job);
+            });
+            tauri_app.manage(App::new(paths, backend::OLLAMA_URL, notify)?);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_setup_state,
+            commands::start_download,
+            commands::run_self_test,
+            commands::start_backend,
+            commands::add_file,
+            commands::list_jobs,
+            commands::get_job,
+            commands::page_image,
+            commands::page_text,
+            commands::save_page_edit,
+            commands::remove_job,
+            commands::open_output,
+            commands::clear_finished,
+            commands::resume_job,
+            commands::get_settings,
+            commands::set_settings,
+            commands::open_log,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|handle, event| {
+            // Managed state isn't dropped on exit, so stop llama-server here.
+            if let RunEvent::Exit = event
+                && let Some(app) = handle.try_state::<App>()
+            {
+                app.stop_backend();
+            }
+        });
+}

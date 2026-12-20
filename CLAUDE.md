@@ -1,0 +1,95 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+**Scriblume** is a cross-platform desktop app that converts handwritten PDFs (from writing tablets or any app with digital handwriting) to
+Markdown with a vision model running locally. Don't mention tablet brands in the repo, PRs or tickets.
+
+Tauri v2 (Rust core in `app/src-tauri/`) with a Svelte + TypeScript UI. It bundles llama.cpp's `llama-server` and
+pdfium, downloads one model on first run (Standard: Qwen3-VL 8B, Light: GLM-OCR), and can use an existing Ollama
+instead.
+
+- Design: `docs/specs/2026-12-20-desktop-app-design.md`
+- Plan (milestones M0–M9): `docs/plans/2026-12-20-desktop-app.md`
+- Model choices, render sizes, checksums: `docs/specs/2026-12-20-model-evaluation-results.md`
+
+## Setup
+
+In each checkout or worktree (the downloaded libraries are git-ignored):
+
+```bash
+cd app
+scripts/fetch-deps.sh macos-arm64   # or windows-x64 / linux-x64
+npm install
+npm run tauri dev
+```
+
+Checks (same as CI, all must pass before pushing):
+
+```bash
+cd app && npm run check
+cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+## Architecture
+
+**Pipeline** (all in `app/src-tauri/src/`):
+1. `pdf.rs`: PDF → per-page PNGs with pdfium, at a fixed long-edge pixel size per model.
+2. `backend.rs`: each image → the managed `llama-server` (OpenAI-style API) or Ollama (native `/api/chat`), with the
+   prompt from `prompt.txt`.
+3. `postprocess.rs`: `merge_lines` joins lines that end mid-sentence (line doesn't end with punctuation), keeping
+   list items (`→`, `①–⑳`, `-`, `•`, numbered) and blank lines. Expected behaviour is in
+   `tests/fixtures/postprocess.json`; edit it by hand to change the behaviour.
+4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
+   output file.
+
+`models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
+`commands.rs` the thin Tauri command layer.
+
+## Notes
+
+- Rust is installed via Homebrew's `rustup`, which isn't on PATH by default. If `cargo` is missing, use `PATH="/opt/homebrew/opt/rustup/bin:$PATH"`.
+- Keep the Tauri command layer thin: logic lives in plain Rust modules with unit tests.
+- Render pages at a fixed long-edge pixel size, never by DPI (vector exports have huge pages).
+- Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which attaches the installers to a draft GitHub Release.
+- Work is tracked in Linear team OCR. PR titles start with the ticket ID, e.g. `[OCR-3] ...`. The repo is public: reference tickets by ID only.
+- `tools/eval_models.py` scores models and render sizes against hand-corrected pages in the git-ignored `eval/`
+  folder, via Ollama or llama-server. It needs `pymupdf`. Personal handwriting and its OCR output never go in the repo.
+
+## OCR Quality Notes
+
+**Print handwriting vs cursive:** Print is dramatically better. Cursive causes frequent word substitutions (e.g. "Flakey"→"Flare", "Connect"→"Command", "team"→"stream") that are at the model's recognition ceiling and cannot be fixed by prompting. Print handwriting produces near-perfect output. Recommend writing in print.
+
+**Vector vs normal PDF export:** Tested both for print and cursive — zero quality difference in either case. Use normal export.
+
+**Prompt changes that helped (cursive):**
+- Preserving first-person "I" at the start of bullet points
+- Capturing marginal/parenthetical annotations (e.g. "(especially)", "(coverage)")
+- Keeping circled numbers (①②③) and arrows (→) intact
+- Not normalising technical terms and file extensions
+
+**Remaining cursive errors at the model's ceiling** (not fixable by prompting):
+- Visually similar cursive word substitutions
+- Phantom characters added to words (e.g. "Architect" → "Architected")
+- File extensions misread (e.g. `.xy` → `.txt`)
+- Multi-line list structure occasionally garbled
+
+## Output Format
+
+Markdown with YAML frontmatter (values quoted, so any file name gives valid YAML), designed for Obsidian:
+```yaml
+---
+title: "filename"
+source: "filename.pdf"
+created: YYYY-MM-DD
+tags: [handwritten, ocr]
+ocr_method: "Qwen3-VL 8B Instruct"
+---
+
+# filename
+
+## Page 1
+```
+Single-page PDFs have no page headings. Plain-text output and no-frontmatter are settings.

@@ -1,0 +1,152 @@
+[
+  {
+    "name": "empty input",
+    "input": "",
+    "expected": ""
+  },
+  {
+    "name": "single line without punctuation",
+    "input": "just a few words",
+    "expected": "just a few words"
+  },
+  {
+    "name": "mid-sentence break",
+    "input": "The meeting was moved\nto Thursday because\nthe room was taken.",
+    "expected": "The meeting was moved to Thursday because the room was taken."
+  },
+  {
+    "name": "uppercase continuation is still merged",
+    "input": "Talk to\nAnna about it.",
+    "expected": "Talk to Anna about it."
+  },
+  {
+    "name": "each sentence-ending punctuation",
+    "input": "One.\nTwo!\nThree?\nFour:\nFive;\nsix",
+    "expected": "One.\nTwo!\nThree?\nFour:\nFive;\nsix"
+  },
+  {
+    "name": "other trailing punctuation keeps merging",
+    "input": "He said \"yes,\"\nthen (maybe)\nleft…\nfor good.",
+    "expected": "He said \"yes,\" then (maybe) left… for good."
+  },
+  {
+    "name": "unfinished sentence at the end",
+    "input": "First line.\nthis one never\nends",
+    "expected": "First line.\nthis one never ends"
+  },
+  {
+    "name": "blank lines are kept",
+    "input": "Para one\ncontinues.\n\nPara two\n\n\nPara three",
+    "expected": "Para one continues.\n\nPara two\n\n\nPara three"
+  },
+  {
+    "name": "blank line ends an open sentence",
+    "input": "open sentence\n\nnext",
+    "expected": "open sentence\n\nnext"
+  },
+  {
+    "name": "only blank lines",
+    "input": "\n\n",
+    "expected": "\n\n"
+  },
+  {
+    "name": "trailing newline",
+    "input": "Done.\n",
+    "expected": "Done.\n"
+  },
+  {
+    "name": "whitespace-only lines count as blank",
+    "input": "a\n   \t\nb",
+    "expected": "a\n\nb"
+  },
+  {
+    "name": "leading and trailing spaces are stripped",
+    "input": "   indented text\n\tand a tab   \nend.  ",
+    "expected": "indented text and a tab end."
+  },
+  {
+    "name": "windows line endings",
+    "input": "line one\r\nline two.\r\n- item\r\n",
+    "expected": "line one line two.\n- item\n"
+  },
+  {
+    "name": "unicode whitespace is stripped",
+    "input": " nbsp　\n em space .",
+    "expected": "nbsp em space ."
+  },
+  {
+    "name": "control separators count as whitespace",
+    "input": "\u001cfile sep\u001f\nnext.",
+    "expected": "file sep next."
+  },
+  {
+    "name": "markers keep lines separate",
+    "input": "# Heading\nintro\n- dash\n* star\n• bullet\n→ arrow\nafter",
+    "expected": "# Heading\nintro\n- dash\n* star\n• bullet\n→ arrow\nafter"
+  },
+  {
+    "name": "dash variants",
+    "input": "->not an arrow\n-- double\nwords - with dash\ninside.",
+    "expected": "->not an arrow\n-- double\nwords - with dash inside."
+  },
+  {
+    "name": "numbered items",
+    "input": "Steps\n1. first\n2) second\n9.no space\n3 without dot\nend",
+    "expected": "Steps\n1. first\n2) second\n9.no space\n3 without dot end"
+  },
+  {
+    "name": "two-digit numbers are not numbered items",
+    "input": "10. ten\n11) eleven\n1.5 litres\nof water.",
+    "expected": "10. ten 11) eleven\n1.5 litres\nof water."
+  },
+  {
+    "name": "lettered items need a space",
+    "input": "a) first\nB. second\nc)third\nd.\nx",
+    "expected": "a) first\nB. second\nc)third d.\nx"
+  },
+  {
+    "name": "lone digit with dot",
+    "input": "1.\n2)\n3",
+    "expected": "1.\n2)\n3"
+  },
+  {
+    "name": "circled numbers",
+    "input": "① one\n② two\n⑩ ten\n⑳ twenty\n⑴ parenthesized one",
+    "expected": "① one\n② two\n⑩ ten\n⑳ twenty\n⑴ parenthesized one"
+  },
+  {
+    "name": "circled number past twenty",
+    "input": "㉑ twenty-one\nnext",
+    "expected": "㉑ twenty-one next"
+  },
+  {
+    "name": "list item closes open sentence",
+    "input": "intro text\n- item\nmore text\nand more.",
+    "expected": "intro text\n- item\nmore text and more."
+  },
+  {
+    "name": "superscript and fullwidth digits",
+    "input": "²) squared\n３. fullwidth\nnext",
+    "expected": "²) squared\n３. fullwidth\nnext"
+  },
+  {
+    "name": "fractions and roman numerals",
+    "input": "½. half\nⅣ. four\nnext",
+    "expected": "½. half Ⅳ. four next"
+  },
+  {
+    "name": "accented and non-latin letters",
+    "input": "é) e acute\nβ. beta\nж) zhe\nnext",
+    "expected": "é) e acute\nβ. beta\nж) zhe\nnext"
+  },
+  {
+    "name": "circled letter is not a letter",
+    "input": "ⓐ) circled a\nnext",
+    "expected": "ⓐ) circled a next"
+  },
+  {
+    "name": "cjk and emoji text",
+    "input": "今日は\n晴れ。\n😀 smile\nend.",
+    "expected": "今日は 晴れ。 😀 smile end."
+  }
+]
