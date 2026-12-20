@@ -1,3 +1,5 @@
+<p align="center"><img src="app/src-tauri/icons/128x128@2x.png" width="128" alt="Scriblume icon"></p>
+
 # Scriblume
 
 Turn handwritten PDFs into Markdown on your own computer. Export your notes from a writing tablet, or any other app
