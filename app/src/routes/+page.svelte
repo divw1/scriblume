@@ -1,15 +1,15 @@
 <!-- Switches between the screens. Setup runs first until a model passes its self-test. -->
 <script lang="ts">
-  import "$lib/app.css";
+  import "#lib/app.css";
   import { onMount } from "svelte";
-  import { getSettings } from "$lib/api";
-  import { engine } from "$lib/engine.svelte";
-  import { friendly } from "$lib/errors";
-  import { jobs } from "$lib/jobs.svelte";
-  import Queue from "$lib/Queue.svelte";
-  import Review from "$lib/Review.svelte";
-  import Settings from "$lib/Settings.svelte";
-  import Setup from "$lib/Setup.svelte";
+  import { getSettings } from "#lib/api.ts";
+  import { engine } from "#lib/engine.svelte.ts";
+  import { friendly } from "#lib/errors.ts";
+  import { jobs } from "#lib/jobs.svelte.ts";
+  import Queue from "#lib/Queue.svelte";
+  import Review from "#lib/Review.svelte";
+  import Settings from "#lib/Settings.svelte";
+  import Setup from "#lib/Setup.svelte";
 
   type Screen =
     | { name: "loading" }
