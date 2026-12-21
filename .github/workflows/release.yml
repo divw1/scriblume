@@ -1,10 +1,13 @@
 name: Release
 
 # Pushing a version tag (v0.1.0, v0.1.0-rc.1, ...) builds the installers and attaches them to a draft
-# GitHub Release. Publishing the draft is a manual step.
+# GitHub Release. Publishing the draft is a manual step, which adds the update manifest (latest.json)
+# the app checks for updates.
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -15,6 +18,7 @@ env:
 
 jobs:
   draft:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,18 +40,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # files: the installer, the update (the installer itself, except on macOS) and its signature
           - os: macos-latest
             target: macos-arm64
-            bundle: dmg
-            file: "*.dmg"
+            bundle: app,dmg
+            files: dmg/*.dmg macos/*.app.tar.gz macos/*.app.tar.gz.sig
           - os: windows-latest
             target: windows-x64
             bundle: nsis
-            file: "*-setup.exe"
+            files: nsis/*-setup.exe nsis/*-setup.exe.sig
           - os: ubuntu-22.04
             target: linux-x64
             bundle: appimage
-            file: "*.AppImage"
+            files: appimage/*.AppImage appimage/*.AppImage.sig
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -80,7 +85,39 @@ jobs:
       - run: npm ci
 
       - name: Build the installer
+        env:
+          # signs the update, which the app checks against the public key in tauri.conf.json
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build --bundles ${{ matrix.bundle }}
 
       - name: Attach it to the draft release
-        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}/${{ matrix.file }}
+        working-directory: app/src-tauri/target/release/bundle
+        run: gh release upload "$TAG" ${{ matrix.files }}
+
+  # The app reads releases/latest/download/latest.json, so only the newest published release that
+  # isn't a pre-release offers itself as an update.
+  manifest:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach the update manifest
+        env:
+          URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir sigs
+          # {signature, url} of the update whose signature file matches $1
+          update() {
+            local sig
+            sig="$(cd sigs && ls $1)"
+            jq -n --arg signature "$(cat "sigs/$sig")" --arg url "$URL/${sig%.sig}" '{$signature, $url}'
+          }
+          jq -n --arg version "${TAG#v}" --arg date "$(date -u +%FT%TZ)" \
+            --arg notes "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)" \
+            --argjson mac "$(update '*.app.tar.gz.sig')" \
+            --argjson windows "$(update '*-setup.exe.sig')" \
+            --argjson linux "$(update '*.AppImage.sig')" \
+            '{$version, $notes, pub_date: $date, platforms: {
+              "darwin-aarch64": $mac, "windows-x86_64": $windows, "linux-x86_64": $linux}}' > latest.json
+          cat latest.json
+          gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber

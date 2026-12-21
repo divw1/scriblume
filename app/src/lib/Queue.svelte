@@ -18,6 +18,8 @@
   import { basename, formatDuration } from "./format";
   import { failed, jobs, processed } from "./jobs.svelte";
   import ProgressBar from "./ProgressBar.svelte";
+  import UpdateOffer from "./UpdateOffer.svelte";
+  import { updates } from "./updates.svelte";
 
   let { onReview, onSettings }: { onReview: (id: string) => void; onSettings: () => void } =
     $props();
@@ -135,6 +137,12 @@
       <span>{engine.error}</span>
       <button onclick={() => engine.start()}>Retry</button>
       <button onclick={onSettings}>Settings</button>
+    </div>
+  {/if}
+
+  {#if updates.available && !updates.dismissed}
+    <div class="banner">
+      <UpdateOffer onLater={() => (updates.dismissed = true)} />
     </div>
   {/if}
 

@@ -206,6 +206,14 @@ impl App {
         drop(engine);
     }
 
+    /// Stops the backend and keeps it from starting again until `install` returns, so an
+    /// update's installer never finds llama-server running.
+    pub async fn with_backend_stopped<T>(&self, install: impl FnOnce() -> T) -> T {
+        let _starting = self.starting.lock().await;
+        self.stop_backend();
+        install()
+    }
+
     /// The self-test: start, read the sample, then run and save the backend.
     async fn try_backend(&self, backend: Backend) -> Result<String> {
         let (server, ocr) = self.start(&backend).await?;
@@ -534,6 +542,18 @@ mod tests {
             env.app.output_file(&job.id).unwrap(),
             env.dir.path().join("Notes.md")
         );
+    }
+
+    #[tokio::test]
+    async fn the_backend_stays_stopped_while_an_update_installs() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        env.app
+            .with_backend_stopped(|| {
+                assert!(env.app.engine().is_none());
+                assert!(env.app.starting.try_lock().is_err(), "a start would wait");
+            })
+            .await;
     }
 
     #[tokio::test]

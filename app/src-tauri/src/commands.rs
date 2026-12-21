@@ -4,21 +4,24 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::app::{App, AppError, SetupState};
 use crate::jobs::{Job, JobError};
-use crate::models::Tier;
+use crate::models::{Progress, Tier};
 use crate::settings::{Backend, Settings};
 
 /// Sent with each model download's progress.
 pub const DOWNLOAD_PROGRESS: &str = "download-progress";
 /// Sent with a job's new state after every change.
 pub const JOB_UPDATED: &str = "job-updated";
+/// Sent with the app update's download progress.
+pub const UPDATE_PROGRESS: &str = "update-progress";
 
 /// The log file, set at start-up. Command errors are added to it, since the UI shows only a
 /// friendly version of them.
@@ -165,6 +168,101 @@ pub async fn open_log(handle: AppHandle, app: State<'_, App>) -> Result<()> {
     open(&handle, app.log_file()?)
 }
 
+// Updates
+
+/// The update the last check found, so installing gets the version the user was shown.
+#[derive(Default)]
+pub struct PendingUpdate(Mutex<Option<Update>>);
+
+/// A newer version of the app.
+#[derive(Debug, Serialize)]
+pub struct UpdateInfo {
+    version: String,
+    /// The release notes.
+    notes: Option<String>,
+}
+
+/// Asks the release server for a newer version. `None` if this one is the newest, and always in
+/// dev builds, which an update would overwrite with the release app.
+#[tauri::command]
+pub async fn check_update(
+    handle: AppHandle,
+    pending: State<'_, PendingUpdate>,
+) -> Result<Option<UpdateInfo>> {
+    if cfg!(debug_assertions) {
+        return Ok(None);
+    }
+    let update = handle
+        .updater()
+        .map_err(update_error)?
+        .check()
+        .await
+        .map_err(update_error)?;
+    let info = update.as_ref().map(|u| UpdateInfo {
+        version: u.version.clone(),
+        notes: u.body.clone(),
+    });
+    *pending.0.lock().unwrap_or_else(|e| e.into_inner()) = update;
+    Ok(info)
+}
+
+/// Downloads the update `check_update` found, checks its signature, installs it and restarts.
+#[tauri::command]
+pub async fn install_update(
+    handle: AppHandle,
+    app: State<'_, App>,
+    pending: State<'_, PendingUpdate>,
+) -> Result<()> {
+    let update = pending
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| Error::new("there is no update to install".into(), false))?;
+    // Checked before the download, which would be wasted.
+    if std::env::current_exe().is_ok_and(|exe| runs_read_only(&exe)) {
+        return Err(Error::new(
+            "update failed: the app runs from a read-only location".into(),
+            false,
+        ));
+    }
+    let (mut done, mut last_percent) = (0, None);
+    let bytes = update
+        .download(
+            |chunk, total| {
+                done += chunk as u64;
+                let total = total.unwrap_or(0);
+                // An event per chunk would flood the UI, so send one per percent.
+                let percent = (total > 0).then(|| done * 100 / total);
+                if percent != last_percent {
+                    last_percent = percent;
+                    let _ = handle.emit(UPDATE_PROGRESS, Progress { done, total });
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(update_error)?;
+    // As when quitting: unfinished jobs resume after the restart. On Windows the installer also
+    // can't replace llama-server while it runs. If installing fails, the UI starts it again.
+    // On Windows `install` starts the installer and exits; it starts the new version when done.
+    app.with_backend_stopped(|| update.install(bytes))
+        .await
+        .map_err(update_error)?;
+    handle.request_restart();
+    Ok(())
+}
+
+/// macOS runs a downloaded app that wasn't moved with Finder from a read-only copy ("App
+/// Translocation"). An app opened from its disk image fails later, with the same read-only error.
+fn runs_read_only(exe: &Path) -> bool {
+    exe.to_string_lossy().contains("/AppTranslocation/")
+}
+
+fn update_error(e: tauri_plugin_updater::Error) -> Error {
+    Error::new(format!("update failed: {e}"), false)
+}
+
 /// Opens `path` in its default app.
 fn open(handle: &AppHandle, path: &Path) -> Result<()> {
     handle
@@ -188,5 +286,29 @@ mod tests {
         let log = std::fs::read_to_string(path).unwrap();
         assert!(log.ends_with(" error: setup has not finished\n"), "{log}");
         assert_eq!(log.lines().count(), 1);
+    }
+
+    #[test]
+    fn read_only_locations_are_detected() {
+        for (exe, read_only) in [
+            (
+                "/Applications/Scriblume.app/Contents/MacOS/scriblume",
+                false,
+            ),
+            (
+                "/Users/me/Applications/Scriblume.app/Contents/MacOS/scriblume",
+                false,
+            ),
+            (
+                "/private/var/folders/28/x/T/AppTranslocation/F6EC/d/Scriblume.app/Contents/MacOS/scriblume",
+                true,
+            ),
+            (
+                "/Volumes/External/Scriblume.app/Contents/MacOS/scriblume",
+                false,
+            ),
+        ] {
+            assert_eq!(runs_read_only(Path::new(exe)), read_only, "{exe}");
+        }
     }
 }

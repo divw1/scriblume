@@ -26,6 +26,8 @@ pub struct Settings {
     pub output_dir: Option<PathBuf>,
     pub format: Format,
     pub frontmatter: bool,
+    /// Look for a new version of the app when it starts.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +37,7 @@ impl Default for Settings {
             output_dir: None,
             format: Format::Markdown,
             frontmatter: true,
+            check_updates: true,
         }
     }
 }
@@ -93,6 +96,7 @@ mod tests {
         assert_eq!(settings.backend, None);
         assert_eq!(settings.format, Format::Markdown);
         assert!(settings.frontmatter);
+        assert!(settings.check_updates);
     }
 
     #[test]
@@ -105,6 +109,7 @@ mod tests {
                 output_dir: Some(PathBuf::from("/notes/out")),
                 format: Format::Text,
                 frontmatter: false,
+                check_updates: false,
             },
             Settings {
                 backend: Some(Backend::Ollama {

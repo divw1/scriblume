@@ -10,6 +10,7 @@
   import Review from "#lib/Review.svelte";
   import Settings from "#lib/Settings.svelte";
   import Setup from "#lib/Setup.svelte";
+  import { updates } from "#lib/updates.svelte.ts";
 
   type Screen =
     | { name: "loading" }
@@ -32,6 +33,7 @@
     try {
       await jobs.init();
       const settings = await getSettings();
+      if (settings.check_updates) updates.check(true);
       if (settings.backend) {
         screen = { name: "queue" };
         engine.start();

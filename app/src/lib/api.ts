@@ -17,6 +17,8 @@ export interface Settings {
   output_dir: string | null;
   format: Format;
   frontmatter: boolean;
+  /** Look for a new version of the app when it starts. */
+  check_updates: boolean;
 }
 
 export type Detection = "NotRunning" | "NoSuitableModel" | { Found: string };
@@ -67,6 +69,13 @@ export interface Job {
   paused: string | null;
   /** Set once the output file is written. */
   output: { path: string; sha256: string } | null;
+}
+
+/** A newer version of the app. */
+export interface UpdateInfo {
+  version: string;
+  /** The release notes. */
+  notes: string | null;
 }
 
 /** What a failed command rejects with. */
@@ -135,6 +144,17 @@ export const updateSettings = async (change: Partial<Settings>) => {
 
 export const openLog = () => invoke<void>("open_log");
 
+// Updates
+
+/** Asks the release server for a newer version; `null` if this one is the newest. */
+export const checkUpdate = () => invoke<UpdateInfo | null>("check_update");
+
+/**
+ * Downloads, verifies and installs the update `checkUpdate` found, then restarts the app, so it
+ * only returns on failure. Progress comes through `onUpdateProgress`.
+ */
+export const installUpdate = () => invoke<void>("install_update");
+
 // Events
 
 export const onDownloadProgress = (handler: (progress: Progress) => void): Promise<UnlistenFn> =>
@@ -143,3 +163,7 @@ export const onDownloadProgress = (handler: (progress: Progress) => void): Promi
 /** Sent with a job's new state after each page, a pause and the output file. */
 export const onJobUpdated = (handler: (job: Job) => void): Promise<UnlistenFn> =>
   listen<Job>("job-updated", (event) => handler(event.payload));
+
+/** `total` is 0 if the server doesn't say how big the update is. */
+export const onUpdateProgress = (handler: (progress: Progress) => void): Promise<UnlistenFn> =>
+  listen<Progress>("update-progress", (event) => handler(event.payload));
