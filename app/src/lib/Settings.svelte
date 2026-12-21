@@ -1,16 +1,21 @@
-<!-- Model, output format and frontmatter. Changes are saved at once. -->
+<!-- Model, output format, frontmatter and updates. Changes are saved at once. -->
 <script lang="ts">
+  import { getVersion } from "@tauri-apps/api/app";
   import { onMount } from "svelte";
   import { getSettings, openLog, updateSettings, type Backend, type Settings } from "./api";
   import { friendly } from "./errors";
+  import UpdateOffer from "./UpdateOffer.svelte";
+  import { updates } from "./updates.svelte";
 
   let { onClose, onChangeModel }: { onClose: () => void; onChangeModel: () => void } = $props();
 
   let settings = $state<Settings | null>(null);
   let error = $state<string | null>(null);
+  let version = $state("");
 
   onMount(async () => {
     try {
+      version = await getVersion();
       settings = await getSettings();
     } catch (e) {
       error = friendly(e);
@@ -96,6 +101,28 @@
     </section>
 
     <section class="card">
+      <h2>Updates</h2>
+      <p>This is version {version}.</p>
+      {#if updates.available}
+        <UpdateOffer />
+      {:else}
+        <button onclick={() => updates.check()} disabled={updates.checking}>
+          {updates.checking ? "Checking…" : "Check for updates"}
+        </button>
+        {#if updates.upToDate}<p class="muted">This is the newest version.</p>{/if}
+        {#if updates.error}<p class="error" role="alert">{updates.error}</p>{/if}
+      {/if}
+      <label>
+        <input
+          type="checkbox"
+          checked={settings.check_updates}
+          onchange={(e) => update({ check_updates: e.currentTarget.checked })}
+        />
+        Check for updates when the app starts
+      </label>
+    </section>
+
+    <section class="card">
       <h2>Troubleshooting</h2>
       <p class="muted">The log file records what the model did, which helps when something fails.</p>
       <button onclick={showLog}>Open log file</button>
@@ -142,6 +169,9 @@
     display: flex;
     gap: 0.5rem;
     align-items: center;
+  }
+  .error {
+    color: var(--danger);
   }
   .indent {
     margin-left: 1.6rem;

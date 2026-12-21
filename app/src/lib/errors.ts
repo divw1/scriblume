@@ -36,6 +36,11 @@ const RULES: [RegExp, string][] = [
   [/is not downloaded/, "The model isn't downloaded yet. Choose it in Settings to download it."],
   [/setup has not finished/, "No model is set up yet. Choose one in Settings."],
   [/model is not running/, "The model isn't running yet. Retry starting it."],
+  [
+    /update failed: .*read-only/i,
+    "Scriblume can't update itself where it is. Move it to your Applications folder, open it from there, then try again.",
+  ],
+  [/update failed/, "The update failed. Check your internet connection, then try again."],
 ];
 
 /** A message for people, not developers. Unknown errors keep their text and point to the log. */

@@ -54,6 +54,9 @@ cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnin
 - Keep the Tauri command layer thin: logic lives in plain Rust modules with unit tests.
 - Render pages at a fixed long-edge pixel size, never by DPI (vector exports have huge pages).
 - Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which attaches the installers to a draft GitHub Release.
+- Updates: publishing the draft attaches `latest.json`, which the app reads from the newest published (non-pre-)release.
+  Updates are signed, so `tauri build` needs `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+  (repo secrets); the app checks them against the public key in `tauri.conf.json`.
 - Work is tracked in Linear team OCR. PR titles start with the ticket ID, e.g. `[OCR-3] ...`. The repo is public: reference tickets by ID only.
 - `tools/eval_models.py` scores models and render sizes against hand-corrected pages in the git-ignored `eval/`
   folder, via Ollama or llama-server. It needs `pymupdf`. Personal handwriting and its OCR output never go in the repo.

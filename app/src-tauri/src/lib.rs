@@ -19,6 +19,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|tauri_app| {
             let path = tauri_app.path();
             let paths = Paths {
@@ -32,6 +33,7 @@ pub fn run() {
                 let _ = handle.emit(commands::JOB_UPDATED, job);
             });
             tauri_app.manage(App::new(paths, backend::OLLAMA_URL, notify)?);
+            tauri_app.manage(commands::PendingUpdate::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -52,6 +54,8 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             commands::open_log,
+            commands::check_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
