@@ -6,6 +6,7 @@ pub mod models;
 pub mod pdf;
 pub mod postprocess;
 pub mod settings;
+pub mod watch;
 
 use std::sync::Arc;
 
@@ -34,6 +35,11 @@ pub fn run() {
             });
             tauri_app.manage(App::new(paths, backend::OLLAMA_URL, notify)?);
             tauri_app.manage(commands::PendingUpdate::default());
+            let handle = tauri_app.handle().clone();
+            std::thread::spawn(move || {
+                let app = handle.state::<App>();
+                app.watch(|scan| commands::report_scan(&handle, scan));
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -53,6 +59,8 @@ pub fn run() {
             commands::resume_job,
             commands::get_settings,
             commands::set_settings,
+            commands::count_unconverted,
+            commands::set_watch_folder,
             commands::open_log,
             commands::check_update,
             commands::install_update,

@@ -26,11 +26,11 @@ npm install
 npm run tauri dev
 ```
 
-Checks (same as CI, all must pass before pushing):
+Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` file):
 
 ```bash
-cd app && npm run check
-cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+(cd app && npm run check)
+(cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
 ```
 
 ## Architecture
@@ -44,6 +44,9 @@ cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnin
    `tests/fixtures/postprocess.json`; edit it by hand to change the behaviour.
 4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
    output file.
+
+`watch.rs` checks the watch folder every minute, queues new and changed PDFs, and keeps `watched.json` (which PDF
+gave which output).
 
 `models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
 `commands.rs` the thin Tauri command layer.
@@ -63,7 +66,7 @@ cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnin
 
 ## OCR Quality Notes
 
-**Print handwriting vs cursive:** Print is dramatically better. Cursive causes frequent word substitutions (e.g. "Flakey"→"Flare", "Connect"→"Command", "team"→"stream") that are at the model's recognition ceiling and cannot be fixed by prompting. Print handwriting produces near-perfect output. Recommend writing in print.
+**Print handwriting vs cursive:** Print is dramatically better. Cursive causes frequent word substitutions (e.g. "Flakey"→"Flare", "Connect"→"Command", "team"→"stream") that prompting didn't fix. Print handwriting produces near-perfect output. Recommend writing in print. The model evaluation had no cursive pages, so the cursive notes here are unconfirmed for the current models.
 
 **Vector vs normal PDF export:** Tested both for print and cursive — zero quality difference in either case. Use normal export.
 
@@ -73,7 +76,7 @@ cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnin
 - Keeping circled numbers (①②③) and arrows (→) intact
 - Not normalising technical terms and file extensions
 
-**Remaining cursive errors at the model's ceiling** (not fixable by prompting):
+**Remaining cursive errors** (prompting didn't fix them):
 - Visually similar cursive word substitutions
 - Phantom characters added to words (e.g. "Architect" → "Architected")
 - File extensions misread (e.g. `.xy` → `.txt`)

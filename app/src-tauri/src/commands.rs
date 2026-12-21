@@ -15,6 +15,7 @@ use crate::app::{App, AppError, SetupState};
 use crate::jobs::{Job, JobError};
 use crate::models::{Progress, Tier};
 use crate::settings::{Backend, Settings};
+use crate::watch::Scan;
 
 /// Sent with each model download's progress.
 pub const DOWNLOAD_PROGRESS: &str = "download-progress";
@@ -22,6 +23,9 @@ pub const DOWNLOAD_PROGRESS: &str = "download-progress";
 pub const JOB_UPDATED: &str = "job-updated";
 /// Sent with the app update's download progress.
 pub const UPDATE_PROGRESS: &str = "update-progress";
+
+/// Sent when a check of the watch folder added or removed jobs, or failed.
+pub const WATCH_SCANNED: &str = "watch-scanned";
 
 /// The log file, set at start-up. Command errors are added to it, since the UI shows only a
 /// friendly version of them.
@@ -63,6 +67,37 @@ fn log(message: &str) {
         // One write, so it can't interleave with llama-server's output.
         let _ = file.write_all(format!("{time} error: {message}\n").as_bytes());
     }
+}
+
+/// The payload of [`WATCH_SCANNED`].
+#[derive(Clone, Debug, Serialize)]
+struct WatchScanned {
+    changed: bool,
+    problems: Vec<WatchProblem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WatchProblem {
+    path: PathBuf,
+    message: String,
+}
+
+/// Tells the UI about a scan of the watch folder, and logs its errors.
+pub fn report_scan(handle: &AppHandle, scan: &Scan) {
+    let problems = scan
+        .errors
+        .iter()
+        .map(|(path, e)| {
+            let message = e.to_string();
+            log(&format!("watch folder: {message}"));
+            WatchProblem {
+                path: path.clone(),
+                message,
+            }
+        })
+        .collect();
+    let changed = scan.changed;
+    let _ = handle.emit(WATCH_SCANNED, WatchScanned { changed, problems });
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -161,6 +196,20 @@ pub async fn get_settings(app: State<'_, App>) -> Result<Settings> {
 #[tauri::command]
 pub async fn set_settings(app: State<'_, App>, settings: Settings) -> Result<()> {
     Ok(app.set_settings(settings).await?)
+}
+
+#[tauri::command]
+pub async fn count_unconverted(app: State<'_, App>, dir: PathBuf) -> Result<usize> {
+    Ok(app.count_unconverted(&dir)?)
+}
+
+#[tauri::command]
+pub async fn set_watch_folder(
+    app: State<'_, App>,
+    dir: Option<PathBuf>,
+    convert_existing: bool,
+) -> Result<()> {
+    Ok(app.set_watch_folder(dir, convert_existing)?)
 }
 
 #[tauri::command]

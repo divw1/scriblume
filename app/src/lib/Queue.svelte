@@ -25,6 +25,7 @@
     $props();
 
   let outputDir = $state<string | null>(null);
+  let watchDir = $state<string | null>(null);
   let dragging = $state(false);
   /** One line per problem, until dismissed. */
   let problems = $state<string[]>([]);
@@ -32,7 +33,10 @@
   let anyFinished = $derived(jobs.list.some((job) => job.output !== null));
 
   onMount(() => {
-    getSettings().then((s) => (outputDir = s.output_dir), report);
+    getSettings().then((s) => {
+      outputDir = s.output_dir;
+      watchDir = s.watch_dir;
+    }, report);
     const unlisten = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === "enter") dragging = true;
       else if (payload.type === "leave") dragging = false;
@@ -71,6 +75,8 @@
         report(e, path);
       }
     }
+    // A new version of a PDF takes the place of its unfinished job.
+    await jobs.reload().catch((e) => problems.push(friendly(e)));
   }
 
   async function chooseFolder() {
@@ -155,6 +161,18 @@
     </div>
   {/if}
 
+  {#if jobs.watchProblems.length}
+    <div class="banner error" role="alert">
+      <div>
+        Problems in the watch folder:
+        <ul>
+          {#each jobs.watchProblems as problem}<li>{problem}</li>{/each}
+        </ul>
+      </div>
+      <button onclick={() => (jobs.watchProblems = [])}>Dismiss</button>
+    </div>
+  {/if}
+
   <section class={["drop", { dragging }]}>
     <p><strong>Drop handwritten PDFs here</strong></p>
     <p class="muted">or</p>
@@ -169,6 +187,14 @@
       <button class="link" onclick={() => saveOutputDir(null)}>Use each PDF's folder</button>
     {/if}
   </div>
+
+  {#if watchDir}
+    <div class="output">
+      <span class="muted">Watching:</span>
+      <span class="path" title={watchDir}>{watchDir}</span>
+      <button class="link" onclick={onSettings}>Change in Settings…</button>
+    </div>
+  {/if}
 
   <section class="jobs" aria-label="Files">
     <div class="jobs-head">

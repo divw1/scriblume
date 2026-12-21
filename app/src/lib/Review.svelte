@@ -1,7 +1,7 @@
 <!-- Fix OCR mistakes next to the page image. Saving rewrites the output file. -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { pageImage, pageText, savePageEdit } from "./api";
+  import { pageImage, pageText, savePageEdit, type Job } from "./api";
   import Dialog, { type DialogButton } from "./Dialog.svelte";
   import { friendly, isConflict } from "./errors";
   import { basename } from "./format";
@@ -11,7 +11,10 @@
 
   const ZOOMS = [0.5, 0.75, 1, 1.5, 2, 3, 4];
 
-  let job = $derived(jobs.get(jobId));
+  let listed = $derived(jobs.get(jobId));
+  /** The job as last listed. A newer version of its PDF can replace it while it's open. */
+  let last: Job | undefined;
+  let job = $derived((last = listed ?? last));
   let index = $state(0);
   let image = $state<string | null>(null);
   /** The page's text as saved, or `null` if the page hasn't been read yet. */
@@ -62,9 +65,12 @@
   /** Saves the page; true if it was saved. Asks first if the output file changed elsewhere. */
   async function save(force = false): Promise<boolean> {
     try {
-      jobs.upsert(await savePageEdit(jobId, index, text, force));
+      const before = job?.output?.path;
+      const updated = await savePageEdit(jobId, index, text, force);
+      jobs.upsert(updated);
       saved = text;
-      message = { text: "Saved", error: false };
+      const path = updated.output?.path;
+      message = { text: before && path && path !== before ? `Saved as ${basename(path)}` : "Saved", error: false };
       return true;
     } catch (e) {
       if (!isConflict(e)) {
@@ -164,6 +170,12 @@
       </div>
     </header>
 
+    {#if !listed}
+      <p class="banner replaced" role="status">
+        A newer version of this PDF has replaced this one. If you save changes here, they go to a separate file.
+      </p>
+    {/if}
+
     <div class="panes">
       <section class="image" aria-label="Page image">
         <div class="zoom actions">
@@ -248,6 +260,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .replaced {
+    margin: 0.6rem 1rem;
   }
   .panes {
     flex: 1;

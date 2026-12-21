@@ -24,6 +24,8 @@
     "allow-resume-job",
     "allow-get-settings",
     "allow-set-settings",
+    "allow-count-unconverted",
+    "allow-set-watch-folder",
     "allow-open-log",
     "allow-check-update",
     "allow-install-update"
