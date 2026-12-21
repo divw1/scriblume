@@ -63,6 +63,10 @@ If it complains about FUSE, install it with `sudo apt install libfuse2` (Ubuntu 
    at any time and the app picks up where it left off.
 3. **Review.** Check each page next to its image and fix what the model got wrong. Saving updates the output file.
 
+To convert notes without adding them by hand, choose a **watch folder** in **Settings**, such as the one your tablet
+syncs PDFs to. While the app is open it checks that folder every minute and converts new and changed PDFs. An updated
+PDF replaces its earlier output; if you edited that output, your file is kept and the new version is saved beside it.
+
 The output goes next to each PDF, or to a folder you choose. In **Settings** you can switch models, choose plain
 text instead of Markdown, and turn the frontmatter off.
 

@@ -16,6 +16,8 @@ const COMMANDS: &[&str] = &[
     "resume_job",
     "get_settings",
     "set_settings",
+    "count_unconverted",
+    "set_watch_folder",
     "open_log",
     "check_update",
     "install_update",

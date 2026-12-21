@@ -45,6 +45,9 @@ Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` 
 4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
    output file.
 
+`watch.rs` checks the watch folder every minute, queues new and changed PDFs, and keeps `watched.json` (which PDF
+gave which output).
+
 `models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
 `commands.rs` the thin Tauri command layer.
 

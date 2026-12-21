@@ -15,6 +15,8 @@ export interface Settings {
   backend: Backend | null;
   /** `null` writes the output next to the source PDF. */
   output_dir: string | null;
+  /** New and changed PDFs here are converted automatically. Change it with `setWatchFolder`. */
+  watch_dir: string | null;
   format: Format;
   frontmatter: boolean;
   /** Look for a new version of the app when it starts. */
@@ -64,6 +66,12 @@ export interface Job {
   model: string;
   render_px: number;
   created: string;
+  /** An earlier output of the same PDF, to be replaced unless it was changed since. */
+  replaces: { path: string; sha256: string } | null;
+  /** The user has saved text for a page. */
+  edited: boolean;
+  /** A newer version of the PDF took its place. Such jobs aren't listed. */
+  replaced: boolean;
   pages: PageState[];
   /** Why the job stopped before finishing. Resuming clears it. */
   paused: string | null;
@@ -142,6 +150,13 @@ export const updateSettings = async (change: Partial<Settings>) => {
   return settings;
 };
 
+/** How many PDFs in `dir` have never been converted. */
+export const countUnconverted = (dir: string) => invoke<number>("count_unconverted", { dir });
+
+/** Watches `dir`, or nothing if `null`. PDFs already there count as new if `convertExisting`. */
+export const setWatchFolder = (dir: string | null, convertExisting: boolean) =>
+  invoke<void>("set_watch_folder", { dir, convertExisting });
+
 export const openLog = () => invoke<void>("open_log");
 
 // Updates
@@ -167,3 +182,14 @@ export const onJobUpdated = (handler: (job: Job) => void): Promise<UnlistenFn> =
 /** `total` is 0 if the server doesn't say how big the update is. */
 export const onUpdateProgress = (handler: (progress: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("update-progress", (event) => handler(event.payload));
+
+export interface WatchScanned {
+  /** Jobs were added or removed. */
+  changed: boolean;
+  /** The files, or the folder, that couldn't be handled. */
+  problems: { path: string; message: string }[];
+}
+
+/** Sent when a check of the watch folder changed the jobs or failed. */
+export const onWatchScanned = (handler: (scan: WatchScanned) => void): Promise<UnlistenFn> =>
+  listen<WatchScanned>("watch-scanned", (event) => handler(event.payload));

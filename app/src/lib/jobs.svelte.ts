@@ -1,6 +1,8 @@
 // The job list shared by the Queue and Review screens, kept up to date by `job-updated` events.
 
-import { listJobs, onJobUpdated, type Job } from "./api";
+import { listJobs, onJobUpdated, onWatchScanned, type Job } from "./api";
+import { friendly } from "./errors";
+import { basename } from "./format";
 
 /** Pages read or failed: the pages the worker has finished with. */
 export function processed(job: Job): number {
@@ -15,10 +17,14 @@ class Jobs {
   list = $state<Job[]>([]);
   /** Average seconds per page seen this session, for time estimates; `null` until measured. */
   secsPerPage = $state<number | null>(null);
+  /** The watch folder's problems, one line each, until dismissed. */
+  watchProblems = $state<string[]>([]);
 
   #started = false;
-  /** Updates that arrive while the list loads. Applied after it, since they are newer. */
+  /** Updates made while the list loads. Applied again after it, since they are newer. */
   #early: Job[] | null = null;
+  /** The latest load. Each waits for the one before. */
+  #loading: Promise<void> = Promise.resolve();
   /** Removed here, so a late event from the worker doesn't bring them back. */
   #removed = new Set<string>();
   /** Each job's last update: when, how many pages were finished, and whether it was paused. */
@@ -30,14 +36,27 @@ class Jobs {
   async init() {
     if (this.#started) return;
     this.#started = true;
-    this.#early = [];
-    await onJobUpdated((job) => (this.#early ? this.#early.push(job) : this.upsert(job)));
+    await onJobUpdated((job) => this.upsert(job));
+    await onWatchScanned(({ changed, problems }) => {
+      this.watchProblems.push(...problems.map((p) => `${basename(p.path)}: ${friendly(p.message)}`));
+      if (changed) this.reload().catch((e) => this.watchProblems.push(friendly(e)));
+    });
+    await this.reload();
+  }
+
+  reload(): Promise<void> {
+    this.#loading = this.#loading.catch(() => {}).then(() => this.#load());
+    return this.#loading;
+  }
+
+  async #load() {
+    const early: Job[] = [];
+    this.#early = early;
     try {
-      this.list = await listJobs();
+      this.list = (await listJobs()).filter((job) => !this.#removed.has(job.id));
     } finally {
-      const early = this.#early;
       this.#early = null;
-      early.forEach((job) => this.upsert(job));
+      early.forEach((job) => this.#put(job));
     }
   }
 
@@ -56,8 +75,16 @@ class Jobs {
   }
 
   upsert(job: Job) {
-    if (this.#removed.has(job.id)) return;
     this.#measure(job);
+    this.#early?.push(job);
+    this.#put(job);
+  }
+
+  #put(job: Job) {
+    if (this.#removed.has(job.id)) return;
+    // The backend no longer lists the finished job whose output this one replaced.
+    const replaced = job.output?.path === job.replaces?.path ? job.output?.path : undefined;
+    if (replaced) this.list = this.list.filter((j) => j.id === job.id || j.output?.path !== replaced);
     const index = this.list.findIndex((j) => j.id === job.id);
     if (index === -1) this.list.push(job);
     else this.list[index] = job;
@@ -66,10 +93,6 @@ class Jobs {
   forget(id: string) {
     this.#removed.add(id);
     this.list = this.list.filter((job) => job.id !== id);
-  }
-
-  async reload() {
-    this.list = (await listJobs()).filter((job) => !this.#removed.has(job.id));
   }
 
   #measure(job: Job) {

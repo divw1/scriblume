@@ -7,16 +7,18 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 
 use crate::backend::{self, Api, BackendError, Detection, ManagedServer, ServerConfig};
-use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Worker};
+use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Output, Worker};
 use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
 use crate::pdf::{PdfError, Renderer};
 use crate::postprocess::merge_lines;
 use crate::settings::{Backend, Settings, SettingsError};
+use crate::watch::{Record, WatchError};
 
 /// Where the app keeps its files.
 pub struct Paths {
@@ -55,9 +57,11 @@ pub enum AppError {
     Pdf(#[from] PdfError),
     #[error(transparent)]
     Job(#[from] JobError),
+    #[error(transparent)]
+    Watch(#[from] WatchError),
 }
 
-type Result<T, E = AppError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = AppError> = std::result::Result<T, E>;
 
 /// What the setup wizard shows.
 #[derive(Debug, Serialize)]
@@ -93,7 +97,7 @@ pub struct App {
     paths: Paths,
     ollama_url: String,
     settings: Mutex<Settings>,
-    store: Arc<JobStore>,
+    pub(crate) store: Arc<JobStore>,
     notify: Arc<Notify>,
     engine: Mutex<Option<Engine>>,
     /// Held while a backend starts or the backend setting changes, so two starts can't run
@@ -101,6 +105,11 @@ pub struct App {
     starting: tokio::sync::Mutex<()>,
     /// Held during a download, so two can't write the same files.
     downloading: tokio::sync::Mutex<()>,
+    /// Which watched PDFs were converted, and to what.
+    pub(crate) watched: Arc<Record>,
+    /// Wakes [`App::watch`] for a check right away.
+    pub(crate) wake: mpsc::Sender<()>,
+    pub(crate) woken: Mutex<mpsc::Receiver<()>>,
 }
 
 impl App {
@@ -122,9 +131,15 @@ impl App {
             }
             loaded => loaded?,
         };
+        let store = JobStore::new(paths.data_dir.join("jobs"));
+        let _ = store.purge(); // those that can't be deleted stay hidden
+        let (wake, woken) = mpsc::channel();
         Ok(Self {
+            watched: Arc::new(Record::new(&paths.data_dir)),
+            wake,
+            woken: Mutex::new(woken),
             settings: Mutex::new(settings),
-            store: Arc::new(JobStore::new(paths.data_dir.join("jobs"))),
+            store: Arc::new(store),
             paths,
             ollama_url: ollama_url.into(),
             notify,
@@ -233,9 +248,7 @@ impl App {
 
         // Saved only once it runs, so setup can't count as finished with nothing running.
         self.run(backend.clone(), server, ocr)?;
-        let mut settings = self.settings();
-        settings.backend = Some(backend);
-        self.save_settings(settings)?;
+        self.update_settings(|settings| settings.backend = Some(backend))?;
         Ok(text)
     }
 
@@ -244,6 +257,17 @@ impl App {
     /// Creates a job for a PDF with the current settings. It is processed once the backend
     /// runs.
     pub fn add_file(&self, source: PathBuf) -> Result<Job> {
+        let job = self.create_and_record(source)?;
+        self.enqueue(&job.id)?;
+        Ok(job)
+    }
+
+    pub(crate) fn create_job(
+        &self,
+        source: PathBuf,
+        created: Option<String>,
+        replaces: Option<Output>,
+    ) -> Result<Job> {
         let settings = self.settings();
         let backend = settings.backend.ok_or(AppError::NotSetUp)?;
         let page_count = Renderer::new(self.pdfium_dir())?.page_count(&source)?;
@@ -254,14 +278,18 @@ impl App {
             frontmatter: settings.frontmatter,
             model: model_name(&backend),
             render_px: render_px(&backend),
-            created: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            created: created.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string()),
+            replaces,
         };
-        let job = self.store.create(new, page_count)?;
-        // Without an engine, the worker queues the job when it starts.
+        Ok(self.store.create(new, page_count)?)
+    }
+
+    /// Queues a new job. Without an engine, the worker does so when it starts.
+    pub(crate) fn enqueue(&self, id: &str) -> Result<()> {
         if let Some(engine) = self.engine().as_ref() {
-            engine.worker.resume(&job.id)?;
+            engine.worker.resume(id)?;
         }
-        Ok(job)
+        Ok(())
     }
 
     pub fn list_jobs(&self) -> Result<Vec<Job>> {
@@ -283,7 +311,12 @@ impl App {
     }
 
     pub fn save_page_edit(&self, id: &str, index: usize, text: &str, force: bool) -> Result<Job> {
-        Ok(self.store.save_page_edit(id, index, text, force)?)
+        let replaced = matches!(self.store.load(id), Err(JobError::NotFound(_)));
+        let job = self.store.save_page_edit(id, index, text, force)?;
+        if replaced && !job.is_finished() {
+            self.enqueue(id)?; // brought back, so its other pages are read too
+        }
+        Ok(job)
     }
 
     pub fn remove_job(&self, id: &str) -> Result<()> {
@@ -313,11 +346,17 @@ impl App {
     }
 
     /// Saves the settings. Changing the backend stops the running one; start the new one with
-    /// [`App::self_test`] or [`App::start_backend`].
+    /// [`App::self_test`] or [`App::start_backend`]. The watch folder stays as it is: only
+    /// [`App::set_watch_folder`] changes it, and `settings` may be older than its last change.
     pub async fn set_settings(&self, settings: Settings) -> Result<()> {
         let _starting = self.starting.lock().await;
         let backend_changed = settings.backend != self.settings().backend;
-        self.save_settings(settings)?;
+        self.update_settings(|current| {
+            *current = Settings {
+                watch_dir: current.watch_dir.take(),
+                ..settings
+            }
+        })?;
         if backend_changed {
             self.stop_backend();
         }
@@ -377,6 +416,7 @@ impl App {
         ocr: backend::Backend,
     ) -> Result<()> {
         let notify = self.notify.clone();
+        let watched = self.watched.clone();
         // Under the lock, so a job added meanwhile is either listed by the new worker or sees
         // it and queues itself (twice is harmless: a finished job is skipped).
         let mut engine = self.engine();
@@ -384,18 +424,28 @@ impl App {
             self.store.clone(),
             Renderer::new(self.pdfium_dir())?,
             Arc::new(ocr),
-            Box::new(move |job| notify(job)),
+            Box::new(move |job| {
+                if job.is_finished() {
+                    // If this fails, the PDF's next version gets a new file: nothing is lost.
+                    let _ = watched.finished(job);
+                }
+                notify(job)
+            }),
         )?;
         *engine = Some(Engine {
             backend,
             worker,
             _server: server,
         });
+        let _ = self.wake.send(());
         Ok(())
     }
 
-    fn save_settings(&self, settings: Settings) -> Result<()> {
+    /// Changes the settings under their lock and saves them.
+    pub(crate) fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
         let mut current = lock(&self.settings);
+        let mut settings = current.clone();
+        change(&mut settings);
         settings.save(&self.paths.data_dir)?;
         *current = settings;
         Ok(())
@@ -414,7 +464,7 @@ impl App {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -443,7 +493,7 @@ fn render_px(backend: &Backend) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -454,16 +504,16 @@ mod tests {
 
     use crate::jobs::PageState;
 
-    struct Env {
-        dir: tempfile::TempDir,
-        app: App,
+    pub(crate) struct Env {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) app: App,
         updates: mpsc::UnboundedReceiver<Job>,
-        ollama: MockServer,
+        pub(crate) ollama: MockServer,
     }
 
     impl Env {
         /// An app whose Ollama answers every page with `answer`.
-        async fn new(answer: &str) -> Self {
+        pub(crate) async fn new(answer: &str) -> Self {
             let ollama = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/api/chat"))
@@ -498,7 +548,7 @@ mod tests {
             self.dir.path().join("Notes.pdf")
         }
 
-        async fn finished(&mut self) -> Job {
+        pub(crate) async fn finished(&mut self) -> Job {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let job = self.updates.recv().await.expect("worker stopped");
@@ -512,7 +562,7 @@ mod tests {
         }
     }
 
-    fn ollama() -> Backend {
+    pub(crate) fn ollama() -> Backend {
         Backend::Ollama {
             model: "qwen3-vl:8b-instruct".into(),
         }

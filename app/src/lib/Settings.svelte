@@ -1,8 +1,18 @@
-<!-- Model, output format, frontmatter and updates. Changes are saved at once. -->
+<!-- Model, output format, frontmatter, watch folder and updates. Changes are saved at once. -->
 <script lang="ts">
   import { getVersion } from "@tauri-apps/api/app";
+  import { open } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
-  import { getSettings, openLog, updateSettings, type Backend, type Settings } from "./api";
+  import {
+    countUnconverted,
+    getSettings,
+    openLog,
+    setWatchFolder,
+    updateSettings,
+    type Backend,
+    type Settings,
+  } from "./api";
+  import Dialog from "./Dialog.svelte";
   import { friendly } from "./errors";
   import UpdateOffer from "./UpdateOffer.svelte";
   import { updates } from "./updates.svelte";
@@ -12,6 +22,9 @@
   let settings = $state<Settings | null>(null);
   let error = $state<string | null>(null);
   let version = $state("");
+  /** A folder just chosen that holds PDFs, while asking whether to convert those. */
+  let chosen = $state<{ dir: string; count: number } | null>(null);
+  let savingFolder = $state(false);
 
   onMount(async () => {
     try {
@@ -37,6 +50,40 @@
     }
   }
 
+  async function chooseWatchFolder() {
+    error = null;
+    savingFolder = true;
+    try {
+      const dir = await open({ directory: true, defaultPath: settings?.watch_dir ?? undefined });
+      if (!dir) return;
+      const count = await countUnconverted(dir);
+      if (count > 0) chosen = { dir, count };
+      else await watchFolder(dir, true);
+    } catch (e) {
+      error = friendly(e);
+    } finally {
+      savingFolder = false;
+    }
+  }
+
+  function answer(convertExisting: boolean) {
+    if (chosen) watchFolder(chosen.dir, convertExisting);
+  }
+
+  async function watchFolder(dir: string | null, convertExisting: boolean) {
+    chosen = null;
+    error = null;
+    savingFolder = true;
+    try {
+      await setWatchFolder(dir, convertExisting);
+      settings = await getSettings();
+    } catch (e) {
+      error = friendly(e);
+    } finally {
+      savingFolder = false;
+    }
+  }
+
   async function showLog() {
     error = null;
     try {
@@ -47,7 +94,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && onClose()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && !chosen && onClose()} />
 
 <main>
   <header>
@@ -101,6 +148,26 @@
     </section>
 
     <section class="card">
+      <h2>Watch folder</h2>
+      {#if settings.watch_dir}
+        <p class="folder">{settings.watch_dir}</p>
+      {/if}
+      <p class="muted">
+        New and changed PDFs in this folder and its subfolders are converted automatically while the app is
+        open. An updated PDF replaces its earlier output. If you edited that output, the new version is saved
+        beside it.
+      </p>
+      <div class="actions">
+        <button onclick={chooseWatchFolder} disabled={savingFolder}>
+          {settings.watch_dir ? "Change folder…" : "Choose folder…"}
+        </button>
+        {#if settings.watch_dir}
+          <button onclick={() => watchFolder(null, false)} disabled={savingFolder}>Stop watching</button>
+        {/if}
+      </div>
+    </section>
+
+    <section class="card">
       <h2>Updates</h2>
       <p>This is version {version}.</p>
       {#if updates.available}
@@ -130,6 +197,19 @@
   {/if}
 </main>
 
+{#if chosen}
+  <Dialog
+    title={chosen.count === 1 ? "Convert the PDF already here?" : `Convert the ${chosen.count} PDFs already here?`}
+    message="New and changed PDFs are converted either way. A large folder can take hours."
+    buttons={[
+      { label: "Convert", primary: true, onclick: () => answer(true) },
+      { label: "Only new ones", onclick: () => answer(false) },
+      { label: "Cancel", onclick: () => (chosen = null) },
+    ]}
+    oncancel={() => (chosen = null)}
+  />
+{/if}
+
 <style>
   main {
     max-width: 40rem;
@@ -152,6 +232,9 @@
   }
   section p {
     margin: 0;
+  }
+  .folder {
+    overflow-wrap: anywhere;
   }
   fieldset {
     border: none;

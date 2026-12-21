@@ -24,6 +24,9 @@ pub struct Settings {
     pub backend: Option<Backend>,
     /// `None` writes the output next to the source PDF.
     pub output_dir: Option<PathBuf>,
+    /// New and changed PDFs in this folder are converted automatically. Set it with
+    /// `App::set_watch_folder`.
+    pub watch_dir: Option<PathBuf>,
     pub format: Format,
     pub frontmatter: bool,
     /// Look for a new version of the app when it starts.
@@ -35,6 +38,7 @@ impl Default for Settings {
         Self {
             backend: None,
             output_dir: None,
+            watch_dir: None,
             format: Format::Markdown,
             frontmatter: true,
             check_updates: true,
@@ -107,6 +111,7 @@ mod tests {
             Settings {
                 backend: Some(Backend::Managed(Tier::Light)),
                 output_dir: Some(PathBuf::from("/notes/out")),
+                watch_dir: Some(PathBuf::from("/notes/in")),
                 format: Format::Text,
                 frontmatter: false,
                 check_updates: false,
