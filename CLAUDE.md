@@ -67,7 +67,7 @@ gave which output). A `.note` and a PDF of the same name share one output, and t
 
 ## OCR Quality Notes
 
-**Print handwriting vs cursive:** Print is dramatically better. Cursive causes frequent word substitutions (e.g. "Flakey"→"Flare", "Connect"→"Command", "team"→"stream") that prompting didn't fix. Print handwriting produces near-perfect output. Recommend writing in print. The model evaluation had no cursive pages, so the cursive notes here are unconfirmed for the current models.
+**Print handwriting vs cursive:** Print is dramatically better. Cursive causes frequent word substitutions (e.g. "Flakey"→"Flare", "Connect"→"Command", "team"→"stream") that prompting didn't fix. Print handwriting produces near-perfect output. Recommend writing in print. The cursive notes here come from earlier models. On one cursive page of about 205 words (2026-12-28), Standard got about 5 words wrong and Light about 25, including numbers and names. Both sometimes swap in a different word that still fits the sentence.
 
 **Vector vs normal PDF export:** Tested both for print and cursive — zero quality difference in either case. Use normal export.
 
