@@ -15,6 +15,7 @@ use crate::app::{App, AppError, SetupState};
 use crate::jobs::{Job, JobError};
 use crate::models::{Progress, Tier};
 use crate::settings::{Backend, Settings};
+use crate::tablet::{Found, Sync};
 use crate::watch::Scan;
 
 /// Sent with each model download's progress.
@@ -26,6 +27,8 @@ pub const UPDATE_PROGRESS: &str = "update-progress";
 
 /// Sent when a check of the watch folder added or removed jobs, or failed.
 pub const WATCH_SCANNED: &str = "watch-scanned";
+/// Sent with the result of each regular check of the tablet.
+pub const TABLET_SYNCED: &str = "tablet-synced";
 
 /// The log file, set at start-up. Command errors are added to it, since the UI shows only a
 /// friendly version of them.
@@ -98,6 +101,21 @@ pub fn report_scan(handle: &AppHandle, scan: &Scan) {
         .collect();
     let changed = scan.changed;
     let _ = handle.emit(WATCH_SCANNED, WatchScanned { changed, problems });
+}
+
+/// Tells the UI about a check of the tablet, and logs its errors if they are new: a tablet that's
+/// asleep gives the same one every time.
+pub fn report_sync(handle: &AppHandle, sync: &Sync, new_errors: bool) {
+    if new_errors {
+        log_sync(sync);
+    }
+    let _ = handle.emit(TABLET_SYNCED, sync);
+}
+
+fn log_sync(sync: &Sync) {
+    for message in &sync.errors {
+        log(&format!("tablet: {message}"));
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -218,6 +236,32 @@ pub async fn set_watch_folder(
     convert_existing: bool,
 ) -> Result<()> {
     Ok(app.set_watch_folder(dir, convert_existing)?)
+}
+
+#[tauri::command]
+pub async fn test_tablet(app: State<'_, App>, address: String) -> Result<Found> {
+    Ok(app.test_tablet(&address).await?)
+}
+
+#[tauri::command]
+pub async fn set_tablet(
+    app: State<'_, App>,
+    address: Option<String>,
+    convert_existing: bool,
+) -> Result<()> {
+    Ok(app.set_tablet(address.as_deref(), convert_existing).await?)
+}
+
+#[tauri::command]
+pub async fn sync_tablet(app: State<'_, App>) -> Result<Option<Sync>> {
+    let sync = app.sync_tablet().await;
+    sync.iter().for_each(log_sync);
+    Ok(sync)
+}
+
+#[tauri::command]
+pub async fn last_sync(app: State<'_, App>) -> Result<Option<Sync>> {
+    Ok(app.last_sync())
 }
 
 #[tauri::command]

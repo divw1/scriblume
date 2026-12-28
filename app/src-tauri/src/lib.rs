@@ -8,6 +8,7 @@ pub mod pdf;
 pub mod postprocess;
 pub mod settings;
 pub mod source;
+pub mod tablet;
 pub mod watch;
 
 use std::sync::Arc;
@@ -42,6 +43,12 @@ pub fn run() {
                 let app = handle.state::<App>();
                 app.watch(|scan| commands::report_scan(&handle, scan));
             });
+            let handle = tauri_app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let app = handle.state::<App>();
+                app.sync_regularly(|sync, new| commands::report_sync(&handle, sync, new))
+                    .await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -63,6 +70,10 @@ pub fn run() {
             commands::set_settings,
             commands::count_unconverted,
             commands::set_watch_folder,
+            commands::test_tablet,
+            commands::set_tablet,
+            commands::sync_tablet,
+            commands::last_sync,
             commands::open_log,
             commands::check_update,
             commands::install_update,

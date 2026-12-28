@@ -22,6 +22,8 @@ export interface Settings {
   watch_dir: string | null;
   /** Kept by the app itself. */
   notes_seen: boolean;
+  /** The tablet whose notes are copied to the watch folder. Change it with `setTablet`. */
+  tablet: string | null;
   format: Format;
   frontmatter: boolean;
   /** Look for a new version of the app when it starts. */
@@ -164,6 +166,36 @@ export const countUnconverted = (dir: string) => invoke<number>("count_unconvert
 export const setWatchFolder = (dir: string | null, convertExisting: boolean) =>
   invoke<void>("set_watch_folder", { dir, convertExisting });
 
+/** A tablet that answered. */
+export interface FoundTablet {
+  /** The complete address. */
+  address: string;
+  notes: number;
+  /** How many of those the app doesn't know yet, to ask whether to convert them. */
+  ask_about: number;
+}
+
+/** The result of a check of the tablet. */
+export interface TabletSync {
+  /** When it ended, in milliseconds since 1970. */
+  at_ms: number;
+  copied: number;
+  errors: string[];
+}
+
+/** Looks for a tablet at `address`. Changes nothing. */
+export const testTablet = (address: string) => invoke<FoundTablet>("test_tablet", { address });
+
+/** Copies notes from the tablet from now on, or stops if `null`. */
+export const setTablet = (address: string | null, convertExisting: boolean) =>
+  invoke<void>("set_tablet", { address, convertExisting });
+
+/** Checks the tablet now; `null` if the sync is off. */
+export const syncTablet = () => invoke<TabletSync | null>("sync_tablet");
+
+/** The last check since the app started, if any. */
+export const lastSync = () => invoke<TabletSync | null>("last_sync");
+
 export const openLog = () => invoke<void>("open_log");
 
 // Updates
@@ -200,3 +232,7 @@ export interface WatchScanned {
 /** Sent when a check of the watch folder changed the jobs or failed. */
 export const onWatchScanned = (handler: (scan: WatchScanned) => void): Promise<UnlistenFn> =>
   listen<WatchScanned>("watch-scanned", (event) => handler(event.payload));
+
+/** Sent with the result of each regular check of the tablet. */
+export const onTabletSynced = (handler: (sync: TabletSync) => void): Promise<UnlistenFn> =>
+  listen<TabletSync>("tablet-synced", (event) => handler(event.payload));

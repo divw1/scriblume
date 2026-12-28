@@ -9,6 +9,7 @@
 //! finished jobs can be removed. It also says which job holds the text of a file's pages, which is
 //! kept when the user clears the list.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -71,7 +72,7 @@ impl Stamp {
 }
 
 /// The SHA-256 of a file's content, read in parts because a year of notes can be around 1 GB.
-fn hash(path: &Path) -> Result<String, WatchError> {
+pub(crate) fn hash(path: &Path) -> Result<String, WatchError> {
     let mut file = File::open(path).map_err(io_error(path))?;
     let (mut hash, mut buffer) = (Sha256::new(), vec![0; 1 << 20]);
     loop {
@@ -580,7 +581,7 @@ impl App {
 
     /// Queues the new and changed files in the watch folder. Those still changing after `settle`
     /// are left for the next scan.
-    fn scan_watch_folder(&self, settle: Duration) -> Scan {
+    pub(crate) fn scan_watch_folder(&self, settle: Duration) -> Scan {
         let mut scan = Scan::default();
         let settings = self.settings();
         let (Some(dir), Some(_)) = (settings.watch_dir, settings.backend) else {
@@ -624,8 +625,11 @@ impl App {
             record.files.get(path).is_none_or(|e| e.stamp != *stamp)
                 || self.is_needed_after_all(&record.files, path)
         });
-        // Notes first: whether a PDF is needed depends on its twin.
-        found.sort_by_key(|(path, _)| FileType::of(path) != Some(FileType::Note));
+        // Notes first: whether a PDF is needed depends on its twin. Then the most recent first.
+        found.sort_by_key(|(path, stamp)| {
+            let is_note = FileType::of(path) == Some(FileType::Note);
+            (!is_note, Reverse(stamp.modified_ms))
+        });
         Ok(found)
     }
 
@@ -1074,7 +1078,8 @@ mod tests {
         save_note(&inbox.join("Good.pdf"), "1");
         let result = env.app.scan_watch_folder(Duration::ZERO);
         assert!(result.changed);
-        let reported: Vec<_> = result.errors.into_iter().map(|(path, _)| path).collect();
+        let mut reported: Vec<_> = result.errors.into_iter().map(|(path, _)| path).collect();
+        reported.sort(); // the most recent came first
         assert_eq!(reported, [bad.clone(), worse]);
         assert!(!scan(&env.app));
 

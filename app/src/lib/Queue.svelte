@@ -11,12 +11,13 @@
     openOutput,
     removeJob,
     resumeJob,
+    syncTablet,
     updateSettings,
     type Job,
   } from "./api";
   import { engine } from "./engine.svelte";
-  import { friendly } from "./errors";
-  import { basename, formatDuration } from "./format";
+  import { describeSyncErrors, friendly } from "./errors";
+  import { basename, describeCopied, formatDuration } from "./format";
   import { failed, jobs, processed } from "./jobs.svelte";
   import ProgressBar from "./ProgressBar.svelte";
   import UpdateOffer from "./UpdateOffer.svelte";
@@ -27,6 +28,12 @@
 
   let outputDir = $state<string | null>(null);
   let watchDir = $state<string | null>(null);
+  /** Notes are copied from a tablet to the watch folder. */
+  let hasTablet = $state(false);
+  let syncing = $state(false);
+  /** What the last click on "Sync now" did, shown for a few seconds. */
+  let synced = $state<string | null>(null);
+  let syncedTimer: ReturnType<typeof setTimeout> | undefined;
   let dragging = $state(false);
   /** One line per problem, until dismissed. */
   let problems = $state<string[]>([]);
@@ -37,6 +44,7 @@
     getSettings().then((s) => {
       outputDir = s.output_dir;
       watchDir = s.watch_dir;
+      hasTablet = s.tablet !== null;
     }, report);
     const unlisten = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === "enter") dragging = true;
@@ -48,6 +56,7 @@
     });
     return () => {
       unlisten.then((f) => f());
+      clearTimeout(syncedTimer);
     };
   });
 
@@ -117,6 +126,22 @@
       await clearFinished();
       await jobs.reload();
     });
+  }
+
+  async function syncNow() {
+    clearTimeout(syncedTimer);
+    synced = null;
+    syncing = true;
+    await act(async () => {
+      const sync = await syncTablet();
+      if (!sync) return;
+      const problem = describeSyncErrors(sync.errors);
+      if (problem) problems.push(problem);
+      if (problem && sync.copied === 0) return;
+      synced = describeCopied(sync.copied);
+      syncedTimer = setTimeout(() => (synced = null), 8000);
+    });
+    syncing = false;
   }
 
   function status(job: Job): string {
@@ -201,7 +226,11 @@
     <div class="output">
       <span class="muted">Watching:</span>
       <span class="path" title={watchDir}>{watchDir}</span>
+      {#if synced}<span class="muted synced" role="status">{synced}</span>{/if}
       <button class="link" onclick={onSettings}>Change in Settings…</button>
+      {#if hasTablet}
+        <button onclick={syncNow} disabled={syncing}>{syncing ? "Syncing…" : "Sync now"}</button>
+      {/if}
     </div>
   {/if}
 
@@ -295,6 +324,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .synced::first-letter {
+    text-transform: uppercase;
   }
   .jobs {
     display: flex;
