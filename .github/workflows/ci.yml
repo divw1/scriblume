@@ -19,14 +19,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: macos-arm64
-          - os: windows-latest
-            target: windows-x64
-          - os: ubuntu-22.04
-            target: linux-x64
-    runs-on: ${{ matrix.os }}
+        target: [macos-arm64, windows-x64, linux-x64]
+        # GitHub is often short of macOS machines, so PRs don't wait for one. Run the checks on a Mac before pushing.
+        exclude:
+          - target: ${{ github.event_name == 'pull_request' && 'macos-arm64' || 'none' }}
+    runs-on: >-
+      ${{ matrix.target == 'macos-arm64' && 'macos-latest' || matrix.target == 'windows-x64' && 'windows-latest'
+      || 'ubuntu-22.04' }}
+    env:
+      # Panics still show line numbers. Full debug info makes linking on Windows slower and the caches bigger.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         shell: bash
@@ -52,9 +54,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app/src-tauri
-          # PRs use the caches of main, as their own would push those out (10 GB limit). Main can lack one for macOS,
-          # when GitHub has no machine free, so there a PR may save its own.
-          save-if: ${{ github.ref == 'refs/heads/main' || runner.os == 'macOS' }}
+          # PRs use the caches of main, as their own would push those out (10 GB limit).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Fetch llama.cpp and pdfium
         run: scripts/fetch-deps.sh ${{ matrix.target }}

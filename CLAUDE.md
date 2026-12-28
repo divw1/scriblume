@@ -26,7 +26,8 @@ npm install
 npm run tauri dev
 ```
 
-Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` file):
+Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` file, and runs on macOS only after
+merging to `main`, not on PRs):
 
 ```bash
 (cd app && npm run check)
