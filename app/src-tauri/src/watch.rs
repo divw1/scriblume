@@ -1,5 +1,9 @@
-//! The watch folder: finds new and changed PDFs, queues them, and remembers which output file
-//! belongs to which PDF, so an update replaces its earlier output.
+//! The watch folder: finds new and changed files, queues them, and remembers which output file
+//! belongs to which, so an update replaces its earlier output.
+//!
+//! A `.note` and a PDF of the same name in the same folder are twins: one note and its export. They
+//! share one output, and the `.note` is the one that's converted, because it's always up to date.
+//! The PDF is used only if the app can't read the `.note`.
 //!
 //! That record is `watched.json` in the app data folder rather than part of the jobs, because
 //! finished jobs can be cleared.
@@ -16,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, AppError, Result, lock};
 use crate::jobs::{Job, JobError, Output, sha256, unchanged, write_atomic};
-use crate::pdf::PdfError;
+use crate::source::FileType;
 
 /// How often the watch folder is checked.
 const SCAN_EVERY: Duration = Duration::from_secs(60);
@@ -68,7 +72,7 @@ fn hash(path: &Path) -> Result<String, WatchError> {
     Ok(sha256(&fs::read(path).map_err(io_error(path))?))
 }
 
-/// The PDFs in `dir` and its subfolders, sorted. Hidden files and symbolic links are skipped,
+/// The supported files in `dir` and its subfolders, sorted. Hidden files and symbolic links are skipped,
 /// and so are subfolders and files that can't be read.
 fn list(dir: &Path) -> Result<Vec<(PathBuf, Stamp)>, WatchError> {
     let mut found = Vec::new();
@@ -87,7 +91,7 @@ fn list(dir: &Path) -> Result<Vec<(PathBuf, Stamp)>, WatchError> {
         if kind.is_dir() {
             entries.extend(fs::read_dir(&path).into_iter().flatten());
         } else if kind.is_file()
-            && is_supported(&path)
+            && FileType::of(&path).is_some()
             && path.to_str().is_some()
             && let Ok(stamp) = Stamp::of(&path)
         {
@@ -98,12 +102,12 @@ fn list(dir: &Path) -> Result<Vec<(PathBuf, Stamp)>, WatchError> {
     Ok(found)
 }
 
-fn is_supported(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+/// Whether `a` and `b` are a `.note` and a PDF of the same name.
+fn are_twins(a: &Path, b: &Path) -> bool {
+    FileType::of(a) != FileType::of(b) && a.file_stem() == b.file_stem() && a.parent() == b.parent()
 }
 
-/// What the app knows about one PDF.
+/// What the app knows about one file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
     stamp: Stamp,
@@ -119,10 +123,17 @@ struct Entry {
     edited: bool,
     /// The first conversion's date, which later ones keep.
     created: Option<String>,
+    /// The job read every page of this version.
+    #[serde(default)]
+    read: bool,
+    /// A PDF left out because of its `.note`, which hasn't been read since. It's used after all
+    /// if that fails.
+    #[serde(default)]
+    skipped: bool,
 }
 
 impl Entry {
-    /// A PDF the app has done nothing with yet.
+    /// A file the app has done nothing with yet.
     fn new(stamp: Stamp, sha256: String) -> Self {
         Self {
             stamp,
@@ -131,12 +142,15 @@ impl Entry {
             output: None,
             edited: false,
             created: None,
+            read: false,
+            skipped: false,
         }
     }
 
     /// Takes over the output of a finished job. If pages failed, that was written beside the
     /// earlier output, which stays the one for the next version to replace.
     fn finish(&mut self, job: &Job) {
+        self.read = !job.has_failed_pages();
         if job.has_failed_pages() && self.replaces().as_ref().is_some_and(unchanged) {
             return;
         }
@@ -145,7 +159,7 @@ impl Entry {
         self.created.get_or_insert_with(|| job.created.clone());
     }
 
-    /// The output that the PDF's next version may replace.
+    /// The output that the file's next version may replace.
     fn replaces(&self) -> Option<Output> {
         self.output.clone().filter(|_| !self.edited)
     }
@@ -153,7 +167,7 @@ impl Entry {
 
 type Files = BTreeMap<PathBuf, Entry>;
 
-/// The entry for the PDF at `path`: its own, or that of the file it was before a rename or move.
+/// The entry for the file at `path`: its own, or that of the file it was before a rename or move.
 fn find_known(files: &Files, path: &Path, sha256: &str) -> Option<PathBuf> {
     if files.contains_key(path) {
         return Some(path.to_owned());
@@ -176,9 +190,14 @@ fn was_renamed(old: &Path, new: &Path) -> bool {
             && matches!((fs::canonicalize(old), fs::canonicalize(new)), (Ok(a), Ok(b)) if a == b))
 }
 
-/// Where `output` would be if it had moved along with its PDF, now at `pdf`.
-fn beside(output: &Output, pdf: &Path) -> PathBuf {
-    pdf.with_file_name(output.path.file_name().unwrap_or_default())
+/// The recorded twin of the file at `path`. It may be gone from the folder.
+fn twin_of(files: &Files, path: &Path) -> Option<PathBuf> {
+    files.keys().find(|other| are_twins(other, path)).cloned()
+}
+
+/// Where `output` would be if it had moved along with its source file, now at `source`.
+fn beside(output: &Output, source: &Path) -> PathBuf {
+    source.with_file_name(output.path.file_name().unwrap_or_default())
 }
 
 /// The record on disk. One user at a time: [`Record::open`] locks it.
@@ -244,10 +263,17 @@ impl Record {
         let mut record = self.open()?;
         let entry = record
             .files
-            .values_mut()
-            .find(|entry| entry.job.as_ref() == Some(&job.id));
-        if let Some(entry) = entry {
+            .iter_mut()
+            .find(|(_, entry)| entry.job.as_ref() == Some(&job.id));
+        if let Some((path, entry)) = entry {
             entry.finish(job);
+            let (path, read) = (path.clone(), entry.read);
+            if read
+                && let Some(twin) = twin_of(&record.files, &path)
+                && let Some(twin) = record.files.get_mut(&twin)
+            {
+                twin.skipped = false; // older than what was read now
+            }
             record.save()?;
         }
         Ok(())
@@ -271,21 +297,25 @@ pub struct Scan {
 }
 
 impl App {
-    /// How many PDFs in `dir` have no output, to ask whether to convert them.
+    /// How many notes in `dir` have no output, to ask whether to convert them. Twins count once.
     pub fn count_unconverted(&self, dir: &Path) -> Result<usize> {
         let found = list_hashed(dir)?;
         let mut record = self.watched.open_or_empty()?;
         self.adopt_jobs(&mut record.files, &found)?; // not saved: only asking
         Ok(found
             .iter()
-            .filter(|(path, _, sha256)| {
-                !find_known(&record.files, path, sha256)
-                    .is_some_and(|known| self.has_output(&record.files[&known], path))
+            .filter(|(path, stamp, sha256)| {
+                let counted_as_note = FileType::of(path) == Some(FileType::Pdf)
+                    && found.iter().any(|(other, ..)| are_twins(other, path));
+                !counted_as_note
+                    && !self.twin_is_enough(&record.files, path, *stamp)
+                    && !find_known(&record.files, path, sha256)
+                        .is_some_and(|known| self.has_output(&record.files[&known], path))
             })
             .count())
     }
 
-    /// Watches `dir`, or nothing if `None`. The PDFs there that have no output are converted
+    /// Watches `dir`, or nothing if `None`. The files there that have no output are converted
     /// too if `convert_existing` is set, and otherwise only once they change.
     pub fn set_watch_folder(&self, dir: Option<PathBuf>, convert_existing: bool) -> Result<()> {
         let Some(dir) = dir else {
@@ -295,6 +325,8 @@ impl App {
         let mut record = self.watched.open_or_empty()?;
         self.adopt_jobs(&mut record.files, &found)?;
         for (path, stamp, sha256) in found {
+            let convert_existing =
+                convert_existing && !self.twin_is_enough(&record.files, &path, stamp);
             let known = find_known(&record.files, &path, &sha256);
             let entry = known.as_ref().map(|known| &record.files[known]);
             // Files left alone here are compared with their entry by the next scan, which
@@ -316,15 +348,54 @@ impl App {
         }
         record.save()?;
         // Still under the record's lock, so a scan can't come between.
-        self.update_settings(|settings| settings.watch_dir = Some(dir))?;
+        self.update_settings(|settings| {
+            settings.watch_dir = Some(dir);
+            settings.notes_seen = true;
+        })?;
         let _ = self.wake.send(());
         Ok(())
     }
 
-    /// Whether the PDF now at `path` has an output file, or a job that may still write one.
+    /// Whether the file now at `path` has an output file, or a job that may still write one.
     fn has_output(&self, entry: &Entry, path: &Path) -> bool {
         let exists = |output: &Output| output.path.exists() || beside(output, path).exists();
         entry.output.as_ref().is_some_and(exists) || (entry.output.is_none() && self.has_job(entry))
+    }
+
+    /// Whether the twin of the file at `path` has an output that is up to date for both. A
+    /// `.note` changed after its PDF was exported has more to read.
+    fn twin_is_enough(&self, files: &Files, path: &Path, stamp: Stamp) -> bool {
+        twin_of(files, path).is_some_and(|twin| {
+            let entry = &files[&twin];
+            self.has_output(entry, &twin)
+                && (FileType::of(path) == Some(FileType::Pdf)
+                    || stamp.modified_ms <= entry.stamp.modified_ms)
+        })
+    }
+
+    /// Whether the file at `path` is a PDF that isn't needed, because its `.note` was read or is
+    /// still queued.
+    fn is_covered(&self, files: &Files, path: &Path) -> bool {
+        FileType::of(path) == Some(FileType::Pdf)
+            && twin_of(files, path)
+                .is_some_and(|note| note.exists() && self.is_read_or_queued(&files[&note]))
+    }
+
+    fn is_read_or_queued(&self, entry: &Entry) -> bool {
+        let job = entry.job.as_ref().and_then(|id| self.store.load(id).ok());
+        job.map_or(entry.read, |job| {
+            !job.is_finished() || !job.has_failed_pages()
+        })
+    }
+
+    /// Whether the PDF at `path` was skipped for a `.note` that then couldn't be read.
+    fn is_needed_after_all(&self, files: &Files, path: &Path) -> bool {
+        files.get(path).is_some_and(|entry| entry.skipped)
+            && twin_of(files, path).is_some_and(|note| {
+                let note = &files[&note];
+                // Not if the user removed the note's job.
+                (note.job.is_none() || self.has_job(note)) && !self.is_read_or_queued(note)
+            })
     }
 
     fn has_job(&self, entry: &Entry) -> bool {
@@ -332,7 +403,7 @@ impl App {
         job.is_some_and(|id| self.store.load(id).is_ok())
     }
 
-    /// Creates a job for a PDF added by hand, and records it so that a scan doesn't convert the
+    /// Creates a job for a file added by hand, and records it so that a scan doesn't convert the
     /// same version again. A new version replaces the earlier output, as in a scan.
     pub(crate) fn create_and_record(&self, source: PathBuf) -> Result<Job> {
         let seen = Stamp::of(&source).and_then(|stamp| Ok((stamp, hash(&source)?)));
@@ -349,6 +420,9 @@ impl App {
             }
             self.follow_up(&mut entry, known.clone())?;
         }
+        if !self.is_covered(&record.files, &source) && self.page_count(&source).is_ok() {
+            self.take_over_from_twin(&mut record.files, &source, &mut entry)?;
+        }
         let job = self.create_job(source.clone(), entry.created.clone(), entry.replaces())?;
         entry.job = Some(job.id.clone());
         record.files.insert(source, entry);
@@ -356,7 +430,7 @@ impl App {
         Ok(job)
     }
 
-    /// Ends the job for a PDF's earlier version, and has `entry`, its new version, continue from
+    /// Ends the job for a file's earlier version, and has `entry`, its new version, continue from
     /// what that left.
     fn follow_up(&self, entry: &mut Entry, mut known: Entry) -> Result<()> {
         if let Some(id) = &known.job
@@ -376,7 +450,38 @@ impl App {
         Ok(())
     }
 
-    /// Adds the PDFs that were converted before the record existed, going by the job list.
+    /// Has `entry`, for the readable file at `path`, continue from what its twin left, if it has no
+    /// output of its own. From then on the output is no longer the twin's.
+    fn take_over_from_twin(&self, files: &mut Files, path: &Path, entry: &mut Entry) -> Result<()> {
+        if entry.output.is_some() || entry.edited {
+            return Ok(());
+        }
+        let Some(twin) = twin_of(files, path).and_then(|twin| files.get_mut(&twin)) else {
+            return Ok(());
+        };
+        let mut seen = Entry::new(twin.stamp, twin.sha256.clone());
+        seen.skipped = FileType::of(path) == Some(FileType::Note);
+        self.follow_up(entry, std::mem::replace(twin, seen))
+    }
+
+    /// Notes the `.note` files in a watch folder chosen when the app only read PDFs, so that
+    /// updating the app doesn't convert them all at once.
+    fn mark_notes_seen(&self, dir: &Path) -> Result<()> {
+        let mut found = list(dir)?;
+        found.retain(|(path, _)| FileType::of(path) == Some(FileType::Note));
+        let mut record = self.watched.open()?;
+        for (path, stamp) in found {
+            let sha256 = hash(&path).unwrap_or_default();
+            record
+                .files
+                .entry(path)
+                .or_insert_with(|| Entry::new(stamp, sha256));
+        }
+        record.save()?;
+        self.update_settings(|settings| settings.notes_seen = true)
+    }
+
+    /// Adds the files that were converted before the record existed, going by the job list.
     fn adopt_jobs(&self, files: &mut Files, found: &[(PathBuf, Stamp, String)]) -> Result<()> {
         let jobs = self.store.list()?;
         for (path, stamp, sha256) in found {
@@ -423,7 +528,7 @@ impl App {
         }
     }
 
-    /// Queues the new and changed PDFs in the watch folder. Those still changing after `settle`
+    /// Queues the new and changed files in the watch folder. Those still changing after `settle`
     /// are left for the next scan.
     fn scan_watch_folder(&self, settle: Duration) -> Scan {
         let mut scan = Scan::default();
@@ -431,7 +536,12 @@ impl App {
         let (Some(dir), Some(_)) = (settings.watch_dir, settings.backend) else {
             return scan;
         };
-        let changed = match self.changed_files(&dir) {
+        let marked = if settings.notes_seen {
+            Ok(())
+        } else {
+            self.mark_notes_seen(&dir)
+        };
+        let changed = match marked.and_then(|()| self.changed_files(&dir)) {
             Ok(changed) => changed,
             Err(e) => {
                 scan.errors.push((dir, e));
@@ -460,7 +570,12 @@ impl App {
     fn changed_files(&self, dir: &Path) -> Result<Vec<(PathBuf, Stamp)>> {
         let mut found = list(dir)?;
         let record = self.watched.open()?;
-        found.retain(|(path, stamp)| record.files.get(path).is_none_or(|e| e.stamp != *stamp));
+        found.retain(|(path, stamp)| {
+            record.files.get(path).is_none_or(|e| e.stamp != *stamp)
+                || self.is_needed_after_all(&record.files, path)
+        });
+        // Notes first: whether a PDF is needed depends on its twin.
+        found.sort_by_key(|(path, _)| FileType::of(path) != Some(FileType::Note));
         Ok(found)
     }
 
@@ -474,6 +589,8 @@ impl App {
             return Ok(false);
         }
         let mut entry = Entry::new(stamp, sha256);
+        let covered = self.is_covered(&record.files, path);
+        let needed_after_all = self.is_needed_after_all(&record.files, path);
         if let Some(old_path) = find_known(&record.files, path, &entry.sha256)
             && let Some(mut known) = record.files.remove(&old_path)
         {
@@ -490,7 +607,7 @@ impl App {
                     *output = candidate;
                 }
             }
-            if known.sha256 == entry.sha256 {
+            if known.sha256 == entry.sha256 && !needed_after_all {
                 let job = known.job.clone().filter(|_| moved);
                 let moved_job = match &job {
                     Some(id) => self.store.relocate(id, path, known.replaces())?,
@@ -504,15 +621,30 @@ impl App {
                 }
                 return Ok(moved_job);
             }
-            self.follow_up(&mut entry, known)?;
+            if covered {
+                known.stamp = entry.stamp;
+                known.sha256 = entry.sha256;
+                entry = known;
+            } else {
+                self.follow_up(&mut entry, known)?;
+            }
+        }
+        if covered {
+            entry.skipped = true;
+            record.files.insert(path.to_owned(), entry);
+            record.save()?;
+            return Ok(false);
+        }
+        if self.page_count(path).is_ok() {
+            self.take_over_from_twin(&mut record.files, path, &mut entry)?;
         }
 
         let replaces = entry.replaces();
         let job = match self.create_job(path.to_owned(), entry.created.clone(), replaces) {
             Ok(job) => job,
             Err(e) => {
-                // Not a readable PDF: remembered, so it's tried again only once it changes.
-                if matches!(e, AppError::Pdf(PdfError::Open { .. })) {
+                // Not a readable file: remembered, so it's tried again only once it changes.
+                if matches!(&e, AppError::Source(e) if e.is_unreadable()) {
                     record.files.insert(path.to_owned(), entry);
                     record.save()?;
                 }
@@ -531,7 +663,7 @@ impl App {
     }
 }
 
-/// The PDFs in `dir` with their hashes, which are empty for files that can't be read.
+/// The files in `dir` with their hashes, which are empty for files that can't be read.
 fn list_hashed(dir: &Path) -> Result<Vec<(PathBuf, Stamp, String)>> {
     Ok(list(dir)?
         .into_iter()
@@ -1146,5 +1278,256 @@ mod tests {
         assert!(!scan(&env.app));
         save_note(&note, "version 2");
         assert!(scan(&env.app));
+    }
+
+    fn save_real_note(path: &Path, version: &str) {
+        fs::write(path, crate::note::tests::sample(version)).unwrap();
+    }
+
+    fn set_modified(path: &Path, secs: u64) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A note that opens, but whose only page can't be drawn.
+    fn save_undrawable_note(path: &Path) {
+        fs::write(path, crate::note::tests::undrawable()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_pdf_is_used_if_the_pages_of_its_note_fail() {
+        let (mut env, inbox) = watching().await;
+        save_undrawable_note(&inbox.join("Plan.note"));
+        save_note(&inbox.join("Plan.pdf"), "1"); // skipped while the note is queued
+        assert!(scan(&env.app));
+        assert!(env.finished().await.has_failed_pages());
+        assert!(scan(&env.app));
+        let job = env.finished().await;
+        assert_eq!(job.source, inbox.join("Plan.pdf"));
+        assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+        assert!(!scan(&env.app));
+
+        // Exported only after the failed job was cleared.
+        save_undrawable_note(&inbox.join("Late.note"));
+        scan(&env.app);
+        env.finished().await;
+        env.app.clear_finished().unwrap();
+        save_note(&inbox.join("Late.pdf"), "1");
+        assert!(scan(&env.app));
+        assert_eq!(env.finished().await.source, inbox.join("Late.pdf"));
+    }
+
+    #[tokio::test]
+    async fn a_pdf_is_used_if_the_job_of_its_note_was_removed() {
+        let (env, inbox) = watching().await;
+        env.app.stop_backend();
+        save_real_note(&inbox.join("Plan.note"), "1");
+        save_note(&inbox.join("Plan.pdf"), "1");
+        scan(&env.app);
+        env.app
+            .remove_job(&env.app.list_jobs().unwrap()[0].id)
+            .unwrap();
+        assert!(!scan(&env.app), "nothing new since the user removed it");
+        save_note(&inbox.join("Plan.pdf"), "version 2");
+        assert!(scan(&env.app));
+    }
+
+    #[tokio::test]
+    async fn a_pdf_that_came_before_its_unreadable_note_is_used() {
+        let (mut env, inbox) = watching().await;
+        let (note, pdf) = (inbox.join("Plan.note"), inbox.join("Plan.pdf"));
+        save_real_note(&note, "1");
+        save_note(&pdf, "1");
+        scan(&env.app);
+        env.finished().await;
+
+        // The PDF is from before the last version that was read, so it stays out.
+        fs::write(&note, "noteSN_FILE_VER_20990001").unwrap();
+        assert_eq!(env.app.scan_watch_folder(Duration::ZERO).errors.len(), 1);
+        assert!(!scan(&env.app));
+
+        save_real_note(&note, "version 2");
+        scan(&env.app);
+        env.finished().await;
+        save_note(&pdf, "the third version");
+        assert!(!scan(&env.app));
+        fs::write(&note, "noteSN_FILE_VER_20990001, version 3").unwrap();
+        let result = env.app.scan_watch_folder(Duration::ZERO);
+        assert_eq!(result.errors.len(), 1);
+        assert!(scan(&env.app));
+        let job = env.finished().await;
+        assert_eq!(job.source, pdf);
+        assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+    }
+
+    #[tokio::test]
+    async fn a_note_added_by_hand_takes_over_the_output_of_its_pdf() {
+        let (mut env, inbox) = watching().await;
+        save_note(&inbox.join("Plan.pdf"), "1");
+        scan(&env.app);
+        env.finished().await;
+        save_real_note(&inbox.join("Plan.note"), "1");
+        env.app.add_file(inbox.join("Plan.note")).unwrap();
+        let output = env.finished().await.output.unwrap();
+        assert_eq!(output.path, inbox.join("Plan.md"));
+        assert!(!scan(&env.app));
+
+        // The PDF by hand is a copy, as asked: the output stays the note's.
+        env.app.add_file(inbox.join("Plan.pdf")).unwrap();
+        let output = env.finished().await.output.unwrap();
+        assert_eq!(output.path, inbox.join("Plan-1.md"));
+        save_real_note(&inbox.join("Plan.note"), "version 2");
+        scan(&env.app);
+        let output = env.finished().await.output.unwrap();
+        assert_eq!(output.path, inbox.join("Plan.md"));
+    }
+
+    #[tokio::test]
+    async fn a_note_newer_than_its_converted_pdf_counts_as_unconverted() {
+        let (mut env, inbox) = watching().await;
+        let (note, pdf) = (inbox.join("Plan.note"), inbox.join("Plan.pdf"));
+        save_note(&pdf, "1");
+        set_modified(&pdf, 2000);
+        scan(&env.app);
+        env.finished().await;
+        env.app.set_watch_folder(None, false).unwrap();
+        save_real_note(&note, "1");
+        for (modified, unconverted) in [(1000, 0), (3000, 1)] {
+            set_modified(&note, modified);
+            assert_eq!(env.app.count_unconverted(&inbox).unwrap(), unconverted);
+            env.app.set_watch_folder(Some(inbox.clone()), true).unwrap();
+            assert_eq!(scan(&env.app), unconverted == 1);
+        }
+        assert_eq!(env.finished().await.source, note);
+    }
+
+    #[tokio::test]
+    async fn a_note_file_is_converted_and_updated_like_a_pdf() {
+        let (mut env, inbox) = watching().await;
+        let note = inbox.join("Plan.note");
+        for version in ["1", "version 2"] {
+            save_real_note(&note, version);
+            assert!(scan(&env.app));
+            let job = env.finished().await;
+            assert_eq!(job.pages.len(), 2);
+            assert!(!job.has_failed_pages());
+            assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_is_converted_instead_of_its_pdf() {
+        let (mut env, inbox) = watching().await;
+        save_note(&inbox.join("Plan.pdf"), "1");
+        save_real_note(&inbox.join("Plan.note"), "1");
+        assert_eq!(env.app.count_unconverted(&inbox).unwrap(), 1);
+        assert!(scan(&env.app));
+        assert_eq!(env.finished().await.source, inbox.join("Plan.note"));
+        save_note(&inbox.join("Plan.pdf"), "version 2");
+        assert!(!scan(&env.app));
+        assert_eq!(env.app.list_jobs().unwrap().len(), 1);
+        assert_eq!(env.app.count_unconverted(&inbox).unwrap(), 0);
+
+        // Without the note, its PDF continues from there.
+        fs::remove_file(inbox.join("Plan.note")).unwrap();
+        save_note(&inbox.join("Plan.pdf"), "the third version");
+        assert!(scan(&env.app));
+        let job = env.finished().await;
+        assert_eq!(job.source, inbox.join("Plan.pdf"));
+        assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+        assert!(!inbox.join("Plan-1.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_note_takes_over_the_output_of_its_pdf() {
+        let (mut env, inbox) = watching().await;
+        for name in ["Plan", "Edited"] {
+            save_note(&inbox.join(name).with_extension("pdf"), name);
+            scan(&env.app);
+            let job = env.finished().await;
+            if name == "Edited" {
+                env.app.save_page_edit(&job.id, 0, "Fixed.", false).unwrap();
+            }
+        }
+        for (name, output) in [("Plan", "Plan.md"), ("Edited", "Edited-1.md")] {
+            save_real_note(&inbox.join(name).with_extension("note"), name);
+            assert!(scan(&env.app));
+            let job = env.finished().await;
+            assert_eq!(job.output.unwrap().path, inbox.join(output));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_takes_the_place_of_its_queued_pdf() {
+        let (env, inbox) = watching().await;
+        env.app.stop_backend();
+        save_note(&inbox.join("Plan.pdf"), "1");
+        scan(&env.app);
+        // A note that can't be read leaves the PDF's job alone.
+        fs::write(inbox.join("Plan.note"), "another app's note").unwrap();
+        let result = env.app.scan_watch_folder(Duration::ZERO);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(
+            env.app.list_jobs().unwrap()[0].source,
+            inbox.join("Plan.pdf")
+        );
+
+        save_real_note(&inbox.join("Plan.note"), "1");
+        assert!(scan(&env.app));
+        let jobs = env.app.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].source, inbox.join("Plan.note"));
+    }
+
+    #[tokio::test]
+    async fn the_pdf_is_used_if_its_note_cannot_be_read() {
+        let (mut env, inbox) = watching().await;
+        save_real_note(&inbox.join("Plan.note"), "1");
+        scan(&env.app);
+        env.finished().await;
+        // As after an update of the tablet that changes the format.
+        fs::write(inbox.join("Plan.note"), "noteSN_FILE_VER_20990001").unwrap();
+        save_note(&inbox.join("Plan.pdf"), "1");
+        let result = env.app.scan_watch_folder(Duration::ZERO);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].0, inbox.join("Plan.note"));
+        let job = env.finished().await;
+        assert_eq!(job.source, inbox.join("Plan.pdf"));
+        assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+        assert!(!scan(&env.app), "reported once");
+    }
+
+    #[tokio::test]
+    async fn notes_from_before_the_app_read_them_wait_for_a_change() {
+        let (mut env, inbox) = watching().await;
+        save_note(&inbox.join("Plan.pdf"), "1");
+        scan(&env.app);
+        env.finished().await;
+        env.app
+            .update_settings(|settings| settings.notes_seen = false)
+            .unwrap();
+        for name in ["Plan.note", "Other.note"] {
+            save_real_note(&inbox.join(name), name);
+        }
+        set_modified(&inbox.join("Plan.note"), 1); // before the export
+        save_note(&inbox.join("New.pdf"), "2");
+        assert!(scan(&env.app));
+        assert_eq!(env.finished().await.source, inbox.join("New.pdf"));
+        assert!(env.app.settings().notes_seen);
+        assert!(!scan(&env.app));
+        assert_eq!(env.app.count_unconverted(&inbox).unwrap(), 1); // Other.note
+
+        save_real_note(&inbox.join("Plan.note"), "version 2");
+        assert!(scan(&env.app));
+        let job = env.finished().await;
+        assert_eq!(job.source, inbox.join("Plan.note"));
+        assert_eq!(job.output.unwrap().path, inbox.join("Plan.md"));
+
+        // Choosing the folder again converts the rest.
+        env.app.set_watch_folder(Some(inbox.clone()), true).unwrap();
+        assert!(scan(&env.app));
+        assert_eq!(env.finished().await.source, inbox.join("Other.note"));
+        assert!(!scan(&env.app));
     }
 }

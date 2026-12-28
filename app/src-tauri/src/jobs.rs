@@ -1,9 +1,9 @@
-//! The job queue: one job per PDF, kept on disk so nothing is lost on a quit or crash.
+//! The job queue: one job per file, kept on disk so nothing is lost on a quit or crash.
 //!
 //! Layout under the store's folder:
 //! `<id>/job.json` (the [`Job`]), `<id>/pages/NNN.png` and `<id>/pages/NNN.md`, numbered from 001,
-//! and until the job is finished `<id>/source.pdf`, a copy of the PDF: the original may change or
-//! move meanwhile.
+//! and until the job is finished `<id>/source.pdf` or `source.note`, a copy of the file: the
+//! original may change or move meanwhile.
 //! A single [`Worker`] processes jobs in order, one page at a time, because the GPU is the
 //! bottleneck.
 
@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, BackendError};
 use crate::models::hex;
-use crate::pdf::{PdfError, Renderer};
 use crate::postprocess::{Format, Meta, OutputOptions, PageText, assemble, merge_lines};
+use crate::source::{FileType, Renderer, SourceError};
 
 const JOB_FILE: &str = "job.json";
 
@@ -57,7 +57,7 @@ pub struct Output {
 #[derive(Clone, Debug)]
 pub struct NewJob {
     pub source: PathBuf,
-    /// `None` writes the output next to the source PDF.
+    /// `None` writes the output next to the source file.
     pub output_dir: Option<PathBuf>,
     pub format: Format,
     pub frontmatter: bool,
@@ -67,7 +67,7 @@ pub struct NewJob {
     pub render_px: u32,
     /// `YYYY-MM-DD`, for the frontmatter.
     pub created: String,
-    /// An earlier output of the same PDF, to be replaced unless it was changed since.
+    /// An earlier output of the same file, to be replaced unless it was changed since.
     pub replaces: Option<Output>,
 }
 
@@ -88,7 +88,7 @@ pub struct Job {
     /// saved by older versions don't say, so they count as edited.
     #[serde(default = "yes")]
     pub edited: bool,
-    /// A newer version of the PDF took this job's place. It is no longer listed or processed,
+    /// A newer version of the file took this job's place. It is no longer listed or processed,
     /// but kept until [`JobStore::purge`], as the user may be editing it. Saving an edit brings
     /// it back.
     #[serde(default)]
@@ -143,7 +143,7 @@ pub enum JobError {
     #[error("{0} was changed outside the app")]
     Conflict(PathBuf),
     #[error(transparent)]
-    Pdf(#[from] PdfError),
+    Source(#[from] SourceError),
 }
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> JobError {
@@ -194,7 +194,7 @@ impl JobStore {
         let created = fs::create_dir(&pages)
             .map_err(io_error(&pages))
             .and_then(|()| {
-                fs::copy(&job.source, self.pdf_copy(&job.id)).map_err(io_error(&job.source))
+                fs::copy(&job.source, self.source_copy(&job)).map_err(io_error(&job.source))
             })
             .and_then(|_| self.write(&job));
         if created.is_err() {
@@ -240,12 +240,12 @@ impl JobStore {
         }
     }
 
-    /// Marks a job whose PDF has changed as replaced, unless it is finished or holds the user's
+    /// Marks a job whose file has changed as replaced, unless it is finished or holds the user's
     /// edits. Returns the job if it was kept.
     pub fn discard(&self, id: &str) -> Result<Option<Job>, JobError> {
         let _guard = self.lock();
         let mut job = match self.read_current(id) {
-            // A damaged job isn't listed either, and must not block its PDF.
+            // A damaged job isn't listed either, and must not block its file.
             Err(JobError::NotFound(_) | JobError::Parse { .. }) => return Ok(None),
             job => job?,
         };
@@ -257,7 +257,7 @@ impl JobStore {
         Ok(None)
     }
 
-    /// Points an unfinished job at its PDF's new place, and at the output to replace there.
+    /// Points an unfinished job at its file's new place, and at the output to replace there.
     /// Returns whether there was such a job.
     pub fn relocate(
         &self,
@@ -430,11 +430,11 @@ impl JobStore {
         } else {
             self.write_new_file(&mut job, &content)?;
         }
-        let _ = fs::remove_file(self.pdf_copy(id)); // no longer needed
+        let _ = fs::remove_file(self.source_copy(&job)); // no longer needed
         Ok(job)
     }
 
-    /// Writes the output to `<pdf name>.md` (or `.txt`), with `-1`, `-2`, … added if a file of
+    /// Writes the output to `<file name>.md` (or `.txt`), with `-1`, `-2`, … added if a file of
     /// that name exists already, and saves the job.
     fn write_new_file(&self, job: &mut Job, content: &str) -> Result<(), JobError> {
         let (stem, ext) = (file_stem(&job.source), extension(job));
@@ -520,8 +520,13 @@ impl JobStore {
             .join(format!("{:03}.{ext}", index + 1))
     }
 
-    fn pdf_copy(&self, id: &str) -> PathBuf {
-        self.job_dir(id).join("source.pdf")
+    /// The extension tells the renderer how to read it.
+    fn source_copy(&self, job: &Job) -> PathBuf {
+        let name = match FileType::of(&job.source) {
+            Some(FileType::Note) => "source.note",
+            _ => "source.pdf",
+        };
+        self.job_dir(&job.id).join(name)
     }
 
     /// Creates a new job folder named by the time, so names sort oldest first.
@@ -656,7 +661,7 @@ impl Worker {
         Ok(worker)
     }
 
-    /// Creates a job for a PDF and queues it.
+    /// Creates a job for a file and queues it.
     pub fn add(&self, new: NewJob) -> Result<Job, JobError> {
         let page_count = self.renderer.page_count(&new.source)?;
         let job = self.store.create(new, page_count)?;
@@ -698,7 +703,7 @@ enum Outcome {
     /// The text was saved before a crash.
     Saved,
     Failed(String),
-    /// The backend or source PDF can't be used: the page stays pending and the job pauses.
+    /// The backend or source file can't be used: the page stays pending and the job pauses.
     Pause(String),
 }
 
@@ -756,7 +761,7 @@ impl Run {
             Ok(png) => png,
             Err(_) => {
                 let renderer = self.renderer.clone();
-                let mut source = self.store.pdf_copy(&job.id);
+                let mut source = self.store.source_copy(job);
                 if !source.exists() {
                     source = job.source.clone(); // a job from an older version
                 }
@@ -768,8 +773,8 @@ impl Run {
                         self.store.save_image(&job.id, index, &png)?;
                         png
                     }
-                    // The PDF was moved, deleted or replaced: no page will render.
-                    Ok(Err(e @ (PdfError::Read { .. } | PdfError::Open { .. }))) => {
+                    // The file was moved, deleted or replaced: no page will render.
+                    Ok(Err(e)) if e.affects_all_pages() => {
                         return Ok(Outcome::Pause(e.to_string()));
                     }
                     Ok(Err(e)) => return Ok(Outcome::Failed(e.to_string())),
@@ -1044,7 +1049,7 @@ mod tests {
 
         let finished = until(&mut updates, Job::is_finished).await;
         assert_eq!(finished.pages, vec![PageState::Done; 2]);
-        assert!(!env.store.pdf_copy(&job.id).exists());
+        assert!(!env.store.source_copy(&job).exists());
     }
 
     #[tokio::test]
@@ -1052,7 +1057,7 @@ mod tests {
         let env = Env::new();
         let job = env.store.create(env.new_job(), 2).unwrap();
         fs::remove_file(&job.source).unwrap();
-        fs::remove_file(env.store.pdf_copy(&job.id)).unwrap();
+        fs::remove_file(env.store.source_copy(&job)).unwrap();
         let ocr = FakeOcr::ok();
         let (_worker, mut updates) = env.worker(ocr.clone());
         let paused = until(&mut updates, |job| job.paused.is_some()).await;

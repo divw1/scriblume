@@ -22,11 +22,14 @@ pub enum Backend {
 pub struct Settings {
     /// `None` until first-run setup has picked one.
     pub backend: Option<Backend>,
-    /// `None` writes the output next to the source PDF.
+    /// `None` writes the output next to the source file.
     pub output_dir: Option<PathBuf>,
-    /// New and changed PDFs in this folder are converted automatically. Set it with
+    /// New and changed files in this folder are converted automatically. Set it with
     /// `App::set_watch_folder`.
     pub watch_dir: Option<PathBuf>,
+    /// The `.note` files in the watch folder have been noted. `false` for a folder chosen when the
+    /// app only read PDFs.
+    pub notes_seen: bool,
     pub format: Format,
     pub frontmatter: bool,
     /// Look for a new version of the app when it starts.
@@ -39,6 +42,7 @@ impl Default for Settings {
             backend: None,
             output_dir: None,
             watch_dir: None,
+            notes_seen: false,
             format: Format::Markdown,
             frontmatter: true,
             check_updates: true,
@@ -112,6 +116,7 @@ mod tests {
                 backend: Some(Backend::Managed(Tier::Light)),
                 output_dir: Some(PathBuf::from("/notes/out")),
                 watch_dir: Some(PathBuf::from("/notes/in")),
+                notes_seen: true,
                 format: Format::Text,
                 frontmatter: false,
                 check_updates: false,

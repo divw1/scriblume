@@ -32,6 +32,10 @@ const RULES: [RegExp, string][] = [
     /not a readable PDF|could not read .*\.pdf/i,
     "This file can't be read as a PDF. Export the note as a PDF and try again.",
   ],
+  [
+    /not a supported \.note file|damaged \.note file|could not read .*\.note/i,
+    "This .note file can't be read. Export the note as a PDF and add that instead.",
+  ],
   [/read no text/, "The model read no text from the sample page. Try the other model."],
   [/is not downloaded/, "The model isn't downloaded yet. Choose it in Settings to download it."],
   [/setup has not finished/, "No model is set up yet. Choose one in Settings."],

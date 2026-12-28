@@ -1,10 +1,11 @@
-<!-- The main screen: add PDFs, choose where the output goes, and follow each file's progress. -->
+<!-- The main screen: add files, choose where the output goes, and follow each file's progress. -->
 <script lang="ts">
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
   import {
     addFile,
+    FILE_TYPES,
     clearFinished,
     getSettings,
     openOutput,
@@ -58,15 +59,19 @@
   async function pick() {
     const paths = await open({
       multiple: true,
-      filters: [{ name: "PDF", extensions: ["pdf", "PDF"] }],
+      filters: [
+        { name: "Notes and PDFs", extensions: FILE_TYPES.flatMap((ext) => [ext, ext.toUpperCase()]) },
+      ],
     });
     if (paths) add(paths);
   }
 
   async function add(paths: string[]) {
     for (const path of paths) {
-      if (!/\.pdf$/i.test(path)) {
-        problems.push(`${basename(path)}: Only PDF files can be added. Export the note as a PDF first.`);
+      if (!FILE_TYPES.some((ext) => path.toLowerCase().endsWith(`.${ext}`))) {
+        problems.push(
+          `${basename(path)}: Only PDF and .note files can be added. Export the note as a PDF first.`,
+        );
         continue;
       }
       try {
@@ -75,7 +80,7 @@
         report(e, path);
       }
     }
-    // A new version of a PDF takes the place of its unfinished job.
+    // A new version of a file takes the place of its unfinished job.
     await jobs.reload().catch((e) => problems.push(friendly(e)));
   }
 
@@ -174,17 +179,17 @@
   {/if}
 
   <section class={["drop", { dragging }]}>
-    <p><strong>Drop handwritten PDFs here</strong></p>
+    <p><strong>Drop handwritten PDFs or .note files here</strong></p>
     <p class="muted">or</p>
     <button class="primary" onclick={pick}>Add files…</button>
   </section>
 
   <div class="output">
     <span class="muted">Save Markdown to:</span>
-    <span class="path" title={outputDir ?? undefined}>{outputDir ?? "The same folder as each PDF"}</span>
+    <span class="path" title={outputDir ?? undefined}>{outputDir ?? "The same folder as each file"}</span>
     <button class="link" onclick={chooseFolder}>Choose output folder…</button>
     {#if outputDir}
-      <button class="link" onclick={() => saveOutputDir(null)}>Use each PDF's folder</button>
+      <button class="link" onclick={() => saveOutputDir(null)}>Use each file's folder</button>
     {/if}
   </div>
 
