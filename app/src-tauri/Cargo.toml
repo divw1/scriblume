@@ -41,6 +41,17 @@ opt-level = 3
 panic = "abort"
 strip = true
 
+# Scaling, compressing and hashing page images is about 10x slower unoptimized, which made tests time out in CI.
+[profile.dev.package]
+scriblume.opt-level = 1
+image.opt-level = 3
+png.opt-level = 3
+fdeflate.opt-level = 3
+miniz_oxide.opt-level = 3
+flate2.opt-level = 3
+crc32fast.opt-level = 3
+sha2.opt-level = 3
+
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
