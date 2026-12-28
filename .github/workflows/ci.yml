@@ -52,6 +52,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app/src-tauri
+          # PRs use the caches of main, as their own would push those out (10 GB limit). Main can lack one for macOS,
+          # when GitHub has no machine free, so there a PR may save its own.
+          save-if: ${{ github.ref == 'refs/heads/main' || runner.os == 'macOS' }}
 
       - name: Fetch llama.cpp and pdfium
         run: scripts/fetch-deps.sh ${{ matrix.target }}
