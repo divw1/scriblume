@@ -18,6 +18,7 @@ use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
 use crate::postprocess::merge_lines;
 use crate::settings::{Backend, Settings, SettingsError};
 use crate::source::{Renderer, SourceError};
+use crate::tablet::{Sync, TabletError};
 use crate::watch::{Record, WatchError};
 
 /// Where the app keeps its files.
@@ -59,6 +60,8 @@ pub enum AppError {
     Job(#[from] JobError),
     #[error(transparent)]
     Watch(#[from] WatchError),
+    #[error(transparent)]
+    Tablet(#[from] TabletError),
 }
 
 pub(crate) type Result<T, E = AppError> = std::result::Result<T, E>;
@@ -110,6 +113,13 @@ pub struct App {
     /// Wakes [`App::watch`] for a check right away.
     pub(crate) wake: mpsc::Sender<()>,
     pub(crate) woken: Mutex<mpsc::Receiver<()>>,
+    /// Which notes on the tablet were seen, and where they were saved.
+    pub(crate) tablet_record: PathBuf,
+    /// Held while the tablet is checked, or the sync is turned on or off.
+    pub(crate) syncing: tokio::sync::Mutex<()>,
+    /// Wakes [`App::sync_regularly`] for a check right away.
+    pub(crate) sync_wake: tokio::sync::Notify,
+    pub(crate) last_sync: Mutex<Option<Sync>>,
 }
 
 impl App {
@@ -142,6 +152,10 @@ impl App {
             watched: Arc::new(watched),
             wake,
             woken: Mutex::new(woken),
+            tablet_record: paths.data_dir.join("tablet.json"),
+            syncing: tokio::sync::Mutex::new(()),
+            sync_wake: tokio::sync::Notify::new(),
+            last_sync: Mutex::new(None),
             settings: Mutex::new(settings),
             store: Arc::new(store),
             paths,
@@ -369,8 +383,9 @@ impl App {
     }
 
     /// Saves the settings. Changing the backend stops the running one; start the new one with
-    /// [`App::self_test`] or [`App::start_backend`]. The watch folder stays as it is: only
-    /// [`App::set_watch_folder`] changes it, and `settings` may be older than its last change.
+    /// [`App::self_test`] or [`App::start_backend`]. The watch folder and
+    /// the tablet stay as they are: only [`App::set_watch_folder`] and [`App::set_tablet`] change
+    /// them, and `settings` may be older than their last change.
     pub async fn set_settings(&self, settings: Settings) -> Result<()> {
         let _starting = self.starting.lock().await;
         let backend_changed = settings.backend != self.settings().backend;
@@ -378,6 +393,7 @@ impl App {
             *current = Settings {
                 watch_dir: current.watch_dir.take(),
                 notes_seen: current.notes_seen,
+                tablet: current.tablet.take(),
                 ..settings
             }
         })?;

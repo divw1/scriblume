@@ -1,4 +1,4 @@
-<!-- Model, output format, frontmatter, watch folder and updates. Changes are saved at once. -->
+<!-- Model, output format, frontmatter, watch folder, tablet and updates. Changes are saved at once. -->
 <script lang="ts">
   import { getVersion } from "@tauri-apps/api/app";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -14,6 +14,7 @@
   } from "./api";
   import Dialog from "./Dialog.svelte";
   import { friendly } from "./errors";
+  import Tablet from "./Tablet.svelte";
   import UpdateOffer from "./UpdateOffer.svelte";
   import { updates } from "./updates.svelte";
 
@@ -25,6 +26,8 @@
   /** A folder just chosen that holds notes, while asking whether to convert those. */
   let chosen = $state<{ dir: string; count: number } | null>(null);
   let savingFolder = $state(false);
+  /** The tablet section shows its own question. */
+  let askingTablet = $state(false);
 
   onMount(async () => {
     try {
@@ -94,7 +97,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && !chosen && onClose()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && !chosen && !askingTablet && onClose()} />
 
 <main>
   <header>
@@ -167,6 +170,8 @@
         {/if}
       </div>
     </section>
+
+    <Tablet {settings} onChanged={(changed) => (settings = changed)} bind:asking={askingTablet} />
 
     <section class="card">
       <h2>Updates</h2>

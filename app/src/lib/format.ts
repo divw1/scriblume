@@ -19,3 +19,9 @@ export function formatDuration(seconds: number): string {
   const m = minutes % 60;
   return m === 0 ? `about ${h} h` : `about ${h} h ${m} min`;
 }
+
+export const countNotes = (count: number) => (count === 1 ? "1 note" : `${count} notes`);
+
+/** What a check of the tablet did. */
+export const describeCopied = (count: number) =>
+  count === 0 ? "no new or changed notes" : `${countNotes(count)} copied`;

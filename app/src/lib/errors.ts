@@ -17,6 +17,24 @@ export function isConflict(e: unknown): boolean {
 
 /** Matched in order against the Rust error text (see the `#[error]` attributes). */
 const RULES: [RegExp, string][] = [
+  [
+    /no answer from the tablet/,
+    "Can't reach the tablet. Wake it up, check that its file server is on and that it's on the same Wi-Fi, then compare the address. If your Mac just asked for permission, allow it and try again. You can also do that under System Settings > Privacy & Security > Local Network.",
+  ],
+  [
+    /not the address of a tablet/,
+    "That isn't an address on your own network. Enter the one the tablet shows, such as 192.168.1.20:8089.",
+  ],
+  [/not a tablet's file server/, "There's no tablet at this address. Enter the one the tablet shows."],
+  [/needs a watch folder/, "Choose a watch folder first. That's where the notes are copied to."],
+  [
+    /only part of .* came from the tablet|no longer on the tablet/,
+    "A note changed or the connection dropped while it was copied. The next check tries again.",
+  ],
+  [
+    /not a valid record of the tablet/,
+    "The list of copied notes is damaged. Turn the tablet sync off and on again to start a new one.",
+  ],
   [/ran out of memory/, "Not enough memory for this model. Try the Light model in Settings."],
   [
     /llama-server (stopped|was not ready)|could not start|could not load the pdfium/,
@@ -55,4 +73,11 @@ export function friendly(e: unknown): string {
   }
   const sentence = message.charAt(0).toUpperCase() + message.slice(1).replace(/\.?$/, ".");
   return `${sentence} The log file in Settings may have details.`;
+}
+
+/** The first problem of a check of the tablet, and how many there were. `null` without any. */
+export function describeSyncErrors(errors: string[]): string | null {
+  if (errors.length === 0) return null;
+  const more = errors.length > 1 ? ` (${errors.length} problems in total; see the log file.)` : "";
+  return friendly(errors[0]) + more;
 }

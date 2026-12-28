@@ -30,6 +30,9 @@ pub struct Settings {
     /// The `.note` files in the watch folder have been noted. `false` for a folder chosen when the
     /// app only read PDFs.
     pub notes_seen: bool,
+    /// The address of the tablet whose notes are copied to the watch folder. Set it with
+    /// `App::set_tablet`.
+    pub tablet: Option<String>,
     pub format: Format,
     pub frontmatter: bool,
     /// Look for a new version of the app when it starts.
@@ -43,6 +46,7 @@ impl Default for Settings {
             output_dir: None,
             watch_dir: None,
             notes_seen: false,
+            tablet: None,
             format: Format::Markdown,
             frontmatter: true,
             check_updates: true,
@@ -117,6 +121,7 @@ mod tests {
                 output_dir: Some(PathBuf::from("/notes/out")),
                 watch_dir: Some(PathBuf::from("/notes/in")),
                 notes_seen: true,
+                tablet: Some("http://192.168.1.20:8089".into()),
                 format: Format::Text,
                 frontmatter: false,
                 check_updates: false,

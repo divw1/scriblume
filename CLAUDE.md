@@ -51,6 +51,10 @@ merging to `main`, not on PRs):
 `watch.rs` checks the watch folder every minute, queues new and changed files, and keeps `watched.json` (which file
 gave which output). A `.note` and a PDF of the same name share one output, and the `.note` is the one converted.
 
+`tablet.rs` checks a writing tablet's built-in file server every 5 minutes (GET requests only) and copies new and changed
+notes to the watch folder, which does the rest. `tablet.json` keeps which versions were seen and where they were
+saved, so that only a note's own earlier version is replaced. The server is undocumented; its format is described in the module.
+
 `models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
 `commands.rs` the thin Tauri command layer.
 
