@@ -67,9 +67,15 @@ If it complains about FUSE, install it with `sudo apt install libfuse2` (Ubuntu 
 3. **Review.** Check each page next to its image and fix what the model got wrong. Saving updates the output file.
 
 To convert notes without adding them by hand, choose a **watch folder** in **Settings**, such as the one your tablet
-syncs to. While the app is open it checks that folder every minute and converts new and changed files. An updated file
-replaces its earlier output; if you edited that output, your file is kept and the new version is saved beside it. If a
-folder holds a `.note` file and a PDF of the same name, only the `.note` file is converted.
+syncs to. While the app is open it checks that folder every minute and converts new and changed files. If a folder holds
+a `.note` file and a PDF of the same name, only the `.note` file is converted.
+
+When a file changes, only its new and changed pages are read. The other pages keep their text, including your
+corrections in the app, and the new version replaces the earlier output. If you edited that output outside the app, or a
+page you corrected was changed or removed, your file is kept and the new version is saved beside it.
+
+To reuse pages, the app keeps their text on your computer, also after **Clear finished**. **Remove** deletes it for that
+file. If the file is no longer in the list, add it again first.
 
 If the app can't read a `.note` file, for example after an update of the tablet, export the note as a PDF. Files from
 the oldest devices, and `.note` files from other apps, aren't supported.

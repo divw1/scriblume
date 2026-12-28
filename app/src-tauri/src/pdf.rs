@@ -7,9 +7,16 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use image::RgbImage;
 use pdfium_render::prelude::*;
+use sha2::{Digest, Sha256};
 
+use crate::models::hex;
 use crate::source::{encode_png, target_size};
+
+/// The long edge at which pages are compared. The same whatever size the model gets, so that pages
+/// are still recognised after switching models.
+const COMPARE_PX: u32 = 2048;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfError {
@@ -84,21 +91,22 @@ impl Renderer {
         if index >= count {
             return Err(PdfError::PageOutOfRange { index, count });
         }
-        // index < count, and count came from a PdfPageIndex, so the cast is lossless
-        let page = doc
-            .pages()
-            .get(index as PdfPageIndex)
-            .map_err(|source| PdfError::Render { index, source })?;
+        Ok(encode_png(&draw(&doc, index, long_edge_px)?)?)
+    }
 
-        let (width, height) = target_size(page.width().value, page.height().value, long_edge_px);
-        let config = PdfRenderConfig::new().set_target_size(width as i32, height as i32);
-        let image = page
-            .render_with_config(&config)
-            .and_then(|bitmap| bitmap.as_image())
-            .map_err(|source| PdfError::Render { index, source })?
-            .into_rgb8();
-
-        Ok(encode_png(&image)?)
+    /// A fingerprint of each page, or `None` where the page can't be rendered. Pages with the same
+    /// one look the same.
+    pub fn fingerprints(&self, path: impl AsRef<Path>) -> Result<Vec<Option<String>>, PdfError> {
+        let doc = self.open(path.as_ref())?;
+        let fingerprint = |index| {
+            let image = draw(&doc, index, COMPARE_PX).ok()?;
+            let mut hash = Sha256::new_with_prefix("pdf 1");
+            hash.update(image.width().to_le_bytes());
+            hash.update(image.height().to_le_bytes());
+            hash.update(image.as_raw());
+            Some(hex(&hash.finalize()))
+        };
+        Ok((0..page_total(&doc)).map(fingerprint).collect())
     }
 
     fn open(&self, path: &Path) -> Result<PdfDocument<'static>, PdfError> {
@@ -115,12 +123,28 @@ impl Renderer {
     }
 }
 
+/// Renders the page at `index`, which must be in range.
+fn draw(doc: &PdfDocument, index: usize, long_edge_px: u32) -> Result<RgbImage, PdfError> {
+    // The page count is a PdfPageIndex, so the cast is lossless.
+    let page = doc
+        .pages()
+        .get(index as PdfPageIndex)
+        .map_err(|source| PdfError::Render { index, source })?;
+    let (width, height) = target_size(page.width().value, page.height().value, long_edge_px);
+    let config = PdfRenderConfig::new().set_target_size(width as i32, height as i32);
+    Ok(page
+        .render_with_config(&config)
+        .and_then(|bitmap| bitmap.as_image())
+        .map_err(|source| PdfError::Render { index, source })?
+        .into_rgb8())
+}
+
 fn page_total(doc: &PdfDocument) -> usize {
     usize::try_from(doc.pages().len()).unwrap_or(0)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use image::ImageFormat;
 
@@ -134,6 +158,37 @@ mod tests {
 
     fn sample() -> PathBuf {
         resources().join("sample.pdf")
+    }
+
+    /// A PDF with a page for each byte of `pages`. Pages with the same one look the same.
+    pub(crate) fn with_pages(pages: &str) -> Vec<u8> {
+        let kids: String = (0..pages.len())
+            .map(|i| format!("{} 0 R ", 3 + 2 * i))
+            .collect();
+        let mut objects = vec![
+            "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+            format!("<</Type/Pages/Count {}/Kids[{kids}]>>", pages.len()),
+        ];
+        for (i, page) in pages.bytes().enumerate() {
+            let draw = format!("20 20 {page} 9 re f");
+            objects.push(format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents {} 0 R>>",
+                4 + 2 * i
+            ));
+            objects.push(format!(
+                "<</Length {}>>stream\n{draw}\nendstream",
+                draw.len()
+            ));
+        }
+        let mut pdf = "%PDF-1.4\n".to_owned();
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", pdf.len());
+            pdf += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let (start, size) = (pdf.len(), objects.len() + 1);
+        pdf += &format!("{table}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF");
+        pdf.into_bytes()
     }
 
     fn png_size(png: &[u8]) -> (u32, u32) {
@@ -155,6 +210,14 @@ mod tests {
                 assert_eq!(png_size(&png), (width, long_edge));
             }
         }
+    }
+
+    #[test]
+    fn fingerprints_tell_pages_apart() {
+        let found = renderer().fingerprints(sample()).unwrap();
+        assert_eq!(found, renderer().fingerprints(sample()).unwrap());
+        assert_eq!(found.len(), 2);
+        assert!(found[0].is_some() && found[1].is_some() && found[0] != found[1]);
     }
 
     #[test]

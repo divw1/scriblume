@@ -123,14 +123,18 @@
     const total = job.pages.length;
     const bad = failed(job);
     if (job.output) {
-      return bad === 0 ? "Done" : `Done, but ${bad} of ${total} pages couldn't be read`;
+      const reused = job.reused ? `, ${job.reused} of ${total} pages reused` : "";
+      return bad === 0
+        ? `Done${reused}`
+        : `Done${reused}, but ${bad} of ${total} pages couldn't be read`;
     }
     if (job.paused) return `Paused. ${friendly(job.paused)}`;
     if (job !== jobs.active) return "Waiting";
     if (engine.error) return "Waiting for the model";
     if (engine.starting) return "Starting the model…";
-    const page = `Reading page ${processed(job) + 1} of ${total}`;
     const left = total - processed(job);
+    if (left === 0) return "Saving…";
+    const page = `Reading page ${processed(job) + 1} of ${total}`;
     return jobs.secsPerPage === null
       ? page
       : `${page}, ${formatDuration(left * jobs.secsPerPage)} left`;

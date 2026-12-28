@@ -130,19 +130,27 @@ pub async fn start_backend(app: State<'_, App>) -> Result<()> {
 
 // Jobs
 
+/// The job as sent to the UI, which has no use for the fingerprints: 25 KB for a year of notes.
+pub fn for_ui(job: Job) -> Job {
+    Job {
+        fingerprints: Vec::new(),
+        ..job
+    }
+}
+
 #[tauri::command]
 pub async fn add_file(app: State<'_, App>, path: PathBuf) -> Result<Job> {
-    Ok(app.add_file(path)?)
+    Ok(for_ui(app.add_file(path)?))
 }
 
 #[tauri::command]
 pub async fn list_jobs(app: State<'_, App>) -> Result<Vec<Job>> {
-    Ok(app.list_jobs()?)
+    Ok(app.list_jobs()?.into_iter().map(for_ui).collect())
 }
 
 #[tauri::command]
 pub async fn get_job(app: State<'_, App>, id: String) -> Result<Job> {
-    Ok(app.get_job(&id)?)
+    Ok(for_ui(app.get_job(&id)?))
 }
 
 #[tauri::command]
@@ -163,7 +171,7 @@ pub async fn save_page_edit(
     text: String,
     force: bool,
 ) -> Result<Job> {
-    Ok(app.save_page_edit(&id, index, &text, force)?)
+    Ok(for_ui(app.save_page_edit(&id, index, &text, force)?))
 }
 
 #[tauri::command]

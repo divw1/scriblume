@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::Serialize;
 
 use crate::backend::{self, Api, BackendError, Detection, ManagedServer, ServerConfig};
-use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Output, Worker};
+use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Previous, Worker};
 use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
 use crate::postprocess::merge_lines;
 use crate::settings::{Backend, Settings, SettingsError};
@@ -132,10 +132,14 @@ impl App {
             loaded => loaded?,
         };
         let store = JobStore::new(paths.data_dir.join("jobs"));
-        let _ = store.purge(); // those that can't be deleted stay hidden
+        store.remove_incomplete();
+        let watched = Record::new(&paths.data_dir);
+        if let Ok(keep) = watched.jobs() {
+            let _ = store.purge(&keep); // those that can't be deleted stay hidden
+        }
         let (wake, woken) = mpsc::channel();
         Ok(Self {
-            watched: Arc::new(Record::new(&paths.data_dir)),
+            watched: Arc::new(watched),
             wake,
             woken: Mutex::new(woken),
             settings: Mutex::new(settings),
@@ -266,11 +270,11 @@ impl App {
         &self,
         source: PathBuf,
         created: Option<String>,
-        replaces: Option<Output>,
+        previous: Previous,
     ) -> Result<Job> {
         let settings = self.settings();
         let backend = settings.backend.ok_or(AppError::NotSetUp)?;
-        let page_count = self.page_count(&source)?;
+        self.page_count(&source)?; // so that an error names this file and not the job's copy
         let new = NewJob {
             source,
             output_dir: settings.output_dir,
@@ -279,9 +283,10 @@ impl App {
             model: model_name(&backend),
             render_px: render_px(&backend),
             created: created.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string()),
-            replaces,
+            previous,
         };
-        Ok(self.store.create(new, page_count)?)
+        let renderer = Renderer::new(self.pdfium_dir())?;
+        Ok(self.store.create(new, |file| renderer.fingerprints(file))?)
     }
 
     pub(crate) fn page_count(&self, source: &Path) -> Result<usize> {
@@ -323,8 +328,15 @@ impl App {
         Ok(job)
     }
 
+    /// Removes the job and the text kept of its file, whatever that was called before. A new version
+    /// is read from scratch.
     pub fn remove_job(&self, id: &str) -> Result<()> {
-        Ok(self.store.remove(id)?)
+        let source = self.store.find(id).map(|job| job.source);
+        self.store.remove(id)?;
+        if let Ok(keep) = self.watched.jobs_except(id, source.as_deref()) {
+            self.store.purge(&keep)?;
+        }
+        Ok(())
     }
 
     /// The job's output file, once written, so the UI can open it.
@@ -333,8 +345,15 @@ impl App {
         Ok(job.output.ok_or(AppError::NoOutput)?.path)
     }
 
+    /// Empties the list of finished jobs. The text of each file's latest version is kept, for its
+    /// next version to reuse.
     pub fn clear_finished(&self) -> Result<()> {
-        Ok(self.store.clear_finished()?)
+        self.store.hide_finished()?;
+        // Without the record there is no telling which text is still needed.
+        if let Ok(keep) = self.watched.jobs() {
+            self.store.purge(&keep)?;
+        }
+        Ok(())
     }
 
     pub fn resume_job(&self, id: &str) -> Result<()> {

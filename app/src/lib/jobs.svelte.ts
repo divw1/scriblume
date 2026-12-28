@@ -97,7 +97,7 @@ class Jobs {
 
   #measure(job: Job) {
     const now = Date.now();
-    const count = processed(job);
+    const count = processed(job) - job.reused; // those took no reading
     const last = this.#last.get(job.id);
     const paused = job.paused !== null;
     this.#last.set(job.id, { at: now, processed: count, paused });
