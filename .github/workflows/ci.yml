@@ -26,6 +26,9 @@ jobs:
     runs-on: >-
       ${{ matrix.target == 'macos-arm64' && 'macos-latest' || matrix.target == 'windows-x64' && 'windows-latest'
       || 'ubuntu-22.04' }}
+    env:
+      # Panics still show line numbers. Full debug info makes linking on Windows slower and the caches bigger.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         shell: bash
