@@ -6,6 +6,9 @@ Turn handwritten PDFs into Markdown on your own computer. Export your notes from
 that saves digital handwriting as PDF, drop them into Scriblume, and get text you can search, edit and keep in
 Obsidian. Nothing leaves your machine.
 
+Also supports `.note` files (Supernote), without exporting them first. Tested with a note from a Manta; other recent
+models should work too, but haven't been tested.
+
 ## Download
 
 Get the installer for your system from the [latest release](https://github.com/divw1/scriblume/releases/latest):
@@ -59,15 +62,19 @@ If it complains about FUSE, install it with `sudo apt install libfuse2` (Ubuntu 
 
    Already running [Ollama](https://ollama.com) with `qwen3-vl:8b-instruct` or `glm-ocr`? The app offers to use it
    instead, with no download.
-2. **Add PDFs.** Drop them on the window or click **Add files…**. They're processed one after another; you can quit
+2. **Add PDFs or `.note` files.** Drop them on the window or click **Add files…**. They're processed one after another; you can quit
    at any time and the app picks up where it left off.
 3. **Review.** Check each page next to its image and fix what the model got wrong. Saving updates the output file.
 
 To convert notes without adding them by hand, choose a **watch folder** in **Settings**, such as the one your tablet
-syncs PDFs to. While the app is open it checks that folder every minute and converts new and changed PDFs. An updated
-PDF replaces its earlier output; if you edited that output, your file is kept and the new version is saved beside it.
+syncs to. While the app is open it checks that folder every minute and converts new and changed files. An updated file
+replaces its earlier output; if you edited that output, your file is kept and the new version is saved beside it. If a
+folder holds a `.note` file and a PDF of the same name, only the `.note` file is converted.
 
-The output goes next to each PDF, or to a folder you choose. In **Settings** you can switch models, choose plain
+If the app can't read a `.note` file, for example after an update of the tablet, export the note as a PDF. Files from
+the oldest devices, and `.note` files from other apps, aren't supported.
+
+The output goes next to each file, or to a folder you choose. In **Settings** you can switch models, choose plain
 text instead of Markdown, and turn the frontmatter off.
 
 ### Output
@@ -90,7 +97,7 @@ ocr_method: "Qwen3-VL 8B Instruct"
 …
 ```
 
-Single-page PDFs have no page headings. A page the model couldn't read gets a `<!-- page N: OCR failed -->` marker
+Single-page notes have no page headings. A page the model couldn't read gets a `<!-- page N: OCR failed -->` marker
 that you can fill in during review.
 
 ### Tips for good results
@@ -129,5 +136,8 @@ Scriblume is built with [Tauri](https://tauri.app) and [Svelte](https://svelte.d
 (builds by [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)) to read PDFs. The models are
 [Qwen3-VL 8B Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) by the Qwen team at Alibaba and
 [GLM-OCR](https://huggingface.co/ggml-org/GLM-OCR-GGUF) by Z.ai. Each is under its own license.
+
+The `.note` reader was written with the help of [supernote-tool](https://github.com/jya-dev/supernote-tool) by jya-dev,
+which documents much of the format in its code.
 
 Scriblume itself is [MIT licensed](LICENSE).

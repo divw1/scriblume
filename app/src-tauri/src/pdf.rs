@@ -4,12 +4,12 @@
 //! tablets have huge page sizes, and the models gain nothing above about 2048 px.
 
 use std::fs::File;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use image::ImageFormat;
 use pdfium_render::prelude::*;
+
+use crate::source::{encode_png, target_size};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfError {
@@ -76,10 +76,9 @@ impl Renderer {
         index: usize,
         long_edge_px: u32,
     ) -> Result<Vec<u8>, PdfError> {
-        let long_edge = i32::try_from(long_edge_px)
-            .ok()
-            .filter(|&px| px > 0)
-            .ok_or(PdfError::InvalidSize)?;
+        if long_edge_px == 0 || i32::try_from(long_edge_px).is_err() {
+            return Err(PdfError::InvalidSize);
+        }
         let doc = self.open(path.as_ref())?;
         let count = page_total(&doc);
         if index >= count {
@@ -91,17 +90,15 @@ impl Renderer {
             .get(index as PdfPageIndex)
             .map_err(|source| PdfError::Render { index, source })?;
 
-        let (width, height) = target_size(page.width().value, page.height().value, long_edge);
-        let config = PdfRenderConfig::new().set_target_size(width, height);
+        let (width, height) = target_size(page.width().value, page.height().value, long_edge_px);
+        let config = PdfRenderConfig::new().set_target_size(width as i32, height as i32);
         let image = page
             .render_with_config(&config)
             .and_then(|bitmap| bitmap.as_image())
             .map_err(|source| PdfError::Render { index, source })?
             .into_rgb8();
 
-        let mut png = Vec::new();
-        image.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)?;
-        Ok(png)
+        Ok(encode_png(&image)?)
     }
 
     fn open(&self, path: &Path) -> Result<PdfDocument<'static>, PdfError> {
@@ -122,19 +119,10 @@ fn page_total(doc: &PdfDocument) -> usize {
     usize::try_from(doc.pages().len()).unwrap_or(0)
 }
 
-/// Pixel size for a page of `width` × `height` points with its long edge at `long_edge` px.
-fn target_size(width: f32, height: f32, long_edge: i32) -> (i32, i32) {
-    let short = |a: f32, b: f32| ((a / b) * long_edge as f32).round().max(1.0) as i32;
-    if width >= height {
-        (long_edge, short(height, width))
-    } else {
-        (short(width, height), long_edge)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageFormat;
 
     fn resources() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("resources")
@@ -199,13 +187,5 @@ mod tests {
     fn zero_long_edge_is_an_error() {
         let err = renderer().render(sample(), 0, 0).unwrap_err();
         assert!(matches!(err, PdfError::InvalidSize), "{err}");
-    }
-
-    #[test]
-    fn target_size_keeps_aspect_ratio() {
-        assert_eq!(target_size(420.0, 595.0, 2048), (1446, 2048));
-        assert_eq!(target_size(595.0, 420.0, 2048), (2048, 1446));
-        assert_eq!(target_size(100.0, 100.0, 1536), (1536, 1536));
-        assert_eq!(target_size(1.0, 10_000.0, 1024), (1, 1024));
     }
 }

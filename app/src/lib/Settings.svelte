@@ -22,7 +22,7 @@
   let settings = $state<Settings | null>(null);
   let error = $state<string | null>(null);
   let version = $state("");
-  /** A folder just chosen that holds PDFs, while asking whether to convert those. */
+  /** A folder just chosen that holds notes, while asking whether to convert those. */
   let chosen = $state<{ dir: string; count: number } | null>(null);
   let savingFolder = $state(false);
 
@@ -153,9 +153,10 @@
         <p class="folder">{settings.watch_dir}</p>
       {/if}
       <p class="muted">
-        New and changed PDFs in this folder and its subfolders are converted automatically while the app is
-        open. An updated PDF replaces its earlier output. If you edited that output, the new version is saved
-        beside it.
+        New and changed PDFs and .note files (Supernote) in this folder and its subfolders are converted
+        automatically while the app is open. An updated file replaces its earlier output. If you edited that
+        output, the new version is saved beside it. If a folder holds a .note file and a PDF of the same name,
+        only the .note file is converted.
       </p>
       <div class="actions">
         <button onclick={chooseWatchFolder} disabled={savingFolder}>
@@ -199,8 +200,8 @@
 
 {#if chosen}
   <Dialog
-    title={chosen.count === 1 ? "Convert the PDF already here?" : `Convert the ${chosen.count} PDFs already here?`}
-    message="New and changed PDFs are converted either way. A large folder can take hours."
+    title={chosen.count === 1 ? "Convert the note already here?" : `Convert the ${chosen.count} notes already here?`}
+    message="New and changed notes are converted either way. A large folder can take hours."
     buttons={[
       { label: "Convert", primary: true, onclick: () => answer(true) },
       { label: "Only new ones", onclick: () => answer(false) },

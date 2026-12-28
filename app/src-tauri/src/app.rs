@@ -15,9 +15,9 @@ use serde::Serialize;
 use crate::backend::{self, Api, BackendError, Detection, ManagedServer, ServerConfig};
 use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Output, Worker};
 use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
-use crate::pdf::{PdfError, Renderer};
 use crate::postprocess::merge_lines;
 use crate::settings::{Backend, Settings, SettingsError};
+use crate::source::{Renderer, SourceError};
 use crate::watch::{Record, WatchError};
 
 /// Where the app keeps its files.
@@ -54,7 +54,7 @@ pub enum AppError {
     #[error(transparent)]
     Backend(#[from] BackendError),
     #[error(transparent)]
-    Pdf(#[from] PdfError),
+    Source(#[from] SourceError),
     #[error(transparent)]
     Job(#[from] JobError),
     #[error(transparent)]
@@ -105,7 +105,7 @@ pub struct App {
     starting: tokio::sync::Mutex<()>,
     /// Held during a download, so two can't write the same files.
     downloading: tokio::sync::Mutex<()>,
-    /// Which watched PDFs were converted, and to what.
+    /// Which watched files were converted, and to what.
     pub(crate) watched: Arc<Record>,
     /// Wakes [`App::watch`] for a check right away.
     pub(crate) wake: mpsc::Sender<()>,
@@ -254,7 +254,7 @@ impl App {
 
     // Jobs
 
-    /// Creates a job for a PDF with the current settings. It is processed once the backend
+    /// Creates a job for a file with the current settings. It is processed once the backend
     /// runs.
     pub fn add_file(&self, source: PathBuf) -> Result<Job> {
         let job = self.create_and_record(source)?;
@@ -270,7 +270,7 @@ impl App {
     ) -> Result<Job> {
         let settings = self.settings();
         let backend = settings.backend.ok_or(AppError::NotSetUp)?;
-        let page_count = Renderer::new(self.pdfium_dir())?.page_count(&source)?;
+        let page_count = self.page_count(&source)?;
         let new = NewJob {
             source,
             output_dir: settings.output_dir,
@@ -282,6 +282,10 @@ impl App {
             replaces,
         };
         Ok(self.store.create(new, page_count)?)
+    }
+
+    pub(crate) fn page_count(&self, source: &Path) -> Result<usize> {
+        Ok(Renderer::new(self.pdfium_dir())?.page_count(source)?)
     }
 
     /// Queues a new job. Without an engine, the worker does so when it starts.
@@ -354,6 +358,7 @@ impl App {
         self.update_settings(|current| {
             *current = Settings {
                 watch_dir: current.watch_dir.take(),
+                notes_seen: current.notes_seen,
                 ..settings
             }
         })?;
@@ -426,7 +431,7 @@ impl App {
             Arc::new(ocr),
             Box::new(move |job| {
                 if job.is_finished() {
-                    // If this fails, the PDF's next version gets a new file: nothing is lost.
+                    // If this fails, the file's next version gets a new file: nothing is lost.
                     let _ = watched.finished(job);
                 }
                 notify(job)

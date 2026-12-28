@@ -3,9 +3,11 @@ pub mod backend;
 pub mod commands;
 pub mod jobs;
 pub mod models;
+pub mod note;
 pub mod pdf;
 pub mod postprocess;
 pub mod settings;
+pub mod source;
 pub mod watch;
 
 use std::sync::Arc;

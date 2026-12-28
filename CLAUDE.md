@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Scriblume** is a cross-platform desktop app that converts handwritten PDFs (from writing tablets or any app with digital handwriting) to
-Markdown with a vision model running locally. Don't mention tablet brands in the repo, PRs or tickets.
+**Scriblume** is a cross-platform desktop app that converts handwritten PDFs (from writing tablets or any app with
+digital handwriting) and `.note` files to Markdown with a vision model running locally.
 
 Tauri v2 (Rust core in `app/src-tauri/`) with a Svelte + TypeScript UI. It bundles llama.cpp's `llama-server` and
 pdfium, downloads one model on first run (Standard: Qwen3-VL 8B, Light: GLM-OCR), and can use an existing Ollama
@@ -36,7 +36,8 @@ Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` 
 ## Architecture
 
 **Pipeline** (all in `app/src-tauri/src/`):
-1. `pdf.rs`: PDF → per-page PNGs with pdfium, at a fixed long-edge pixel size per model.
+1. `source.rs`: file → per-page PNGs, at a fixed long-edge pixel size per model. It picks the reader: `pdf.rs` (pdfium)
+   or `note.rs` (our own, for an undocumented format; check changes with a real file, which never goes in the repo).
 2. `backend.rs`: each image → the managed `llama-server` (OpenAI-style API) or Ollama (native `/api/chat`), with the
    prompt from `prompt.txt`.
 3. `postprocess.rs`: `merge_lines` joins lines that end mid-sentence (line doesn't end with punctuation), keeping
@@ -45,8 +46,8 @@ Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` 
 4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
    output file.
 
-`watch.rs` checks the watch folder every minute, queues new and changed PDFs, and keeps `watched.json` (which PDF
-gave which output).
+`watch.rs` checks the watch folder every minute, queues new and changed files, and keeps `watched.json` (which file
+gave which output). A `.note` and a PDF of the same name share one output, and the `.note` is the one converted.
 
 `models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
 `commands.rs` the thin Tauri command layer.

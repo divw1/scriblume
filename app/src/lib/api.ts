@@ -4,6 +4,9 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/** The file types the app reads. Mirrors `FileType` in `source.rs`. */
+export const FILE_TYPES = ["pdf", "note"];
+
 export type Tier = "Standard" | "Light";
 
 export type Backend = { Managed: Tier } | { Ollama: { model: string } };
@@ -13,10 +16,12 @@ export type Format = "Markdown" | "Text";
 export interface Settings {
   /** `null` until setup has finished. */
   backend: Backend | null;
-  /** `null` writes the output next to the source PDF. */
+  /** `null` writes the output next to the source file. */
   output_dir: string | null;
-  /** New and changed PDFs here are converted automatically. Change it with `setWatchFolder`. */
+  /** New and changed files here are converted automatically. Change it with `setWatchFolder`. */
   watch_dir: string | null;
+  /** Kept by the app itself. */
+  notes_seen: boolean;
   format: Format;
   frontmatter: boolean;
   /** Look for a new version of the app when it starts. */
@@ -66,11 +71,11 @@ export interface Job {
   model: string;
   render_px: number;
   created: string;
-  /** An earlier output of the same PDF, to be replaced unless it was changed since. */
+  /** An earlier output of the same file, to be replaced unless it was changed since. */
   replaces: { path: string; sha256: string } | null;
   /** The user has saved text for a page. */
   edited: boolean;
-  /** A newer version of the PDF took its place. Such jobs aren't listed. */
+  /** A newer version of the file took its place. Such jobs aren't listed. */
   replaced: boolean;
   pages: PageState[];
   /** Why the job stopped before finishing. Resuming clears it. */
@@ -150,10 +155,10 @@ export const updateSettings = async (change: Partial<Settings>) => {
   return settings;
 };
 
-/** How many PDFs in `dir` have never been converted. */
+/** How many notes in `dir` have never been converted. */
 export const countUnconverted = (dir: string) => invoke<number>("count_unconverted", { dir });
 
-/** Watches `dir`, or nothing if `null`. PDFs already there count as new if `convertExisting`. */
+/** Watches `dir`, or nothing if `null`. Files already there count as new if `convertExisting`. */
 export const setWatchFolder = (dir: string | null, convertExisting: boolean) =>
   invoke<void>("set_watch_folder", { dir, convertExisting });
 

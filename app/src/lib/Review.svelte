@@ -12,7 +12,7 @@
   const ZOOMS = [0.5, 0.75, 1, 1.5, 2, 3, 4];
 
   let listed = $derived(jobs.get(jobId));
-  /** The job as last listed. A newer version of its PDF can replace it while it's open. */
+  /** The job as last listed. A newer version of its file can replace it while it's open. */
   let last: Job | undefined;
   let job = $derived((last = listed ?? last));
   let index = $state(0);
@@ -172,7 +172,7 @@
 
     {#if !listed}
       <p class="banner replaced" role="status">
-        A newer version of this PDF has replaced this one. If you save changes here, they go to a separate file.
+        A newer version of this note has replaced this one. If you save changes here, they go to a separate file.
       </p>
     {/if}
 
