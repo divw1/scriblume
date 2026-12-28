@@ -75,9 +75,11 @@ export interface Job {
   replaces: { path: string; sha256: string } | null;
   /** The user has saved text for a page. */
   edited: boolean;
-  /** A newer version of the file took its place. Such jobs aren't listed. */
+  /** A newer version of the file took its place, or it was cleared. Such jobs aren't listed. */
   replaced: boolean;
   pages: PageState[];
+  /** How many pages took over their text from the file's earlier version. */
+  reused: number;
   /** Why the job stopped before finishing. Resuming clears it. */
   paused: string | null;
   /** Set once the output file is written. */

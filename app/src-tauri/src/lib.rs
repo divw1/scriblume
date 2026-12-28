@@ -33,7 +33,7 @@ pub fn run() {
             let _ = commands::LOG_FILE.set(paths.log_file.clone());
             let handle = tauri_app.handle().clone();
             let notify = Arc::new(move |job: &Job| {
-                let _ = handle.emit(commands::JOB_UPDATED, job);
+                let _ = handle.emit(commands::JOB_UPDATED, commands::for_ui(job.clone()));
             });
             tauri_app.manage(App::new(paths, backend::OLLAMA_URL, notify)?);
             tauri_app.manage(commands::PendingUpdate::default());

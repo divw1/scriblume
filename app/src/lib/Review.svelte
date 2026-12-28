@@ -16,14 +16,17 @@
   let last: Job | undefined;
   let job = $derived((last = listed ?? last));
   let index = $state(0);
-  let image = $state<string | null>(null);
   /** The page's text as saved, or `null` if the page hasn't been read yet. */
   let saved = $state<string | null>(null);
   let text = $state("");
   let zoom = $state(1);
   let thumbs = $state<(string | null)[]>([]);
+  /** The page's image when it was opened. */
+  let opened = $state<string | null>(null);
   let message = $state<{ text: string; error: boolean } | null>(null);
   let dialog = $state<{ title: string; message: string; buttons: DialogButton[] } | null>(null);
+  /** The same image as the thumbnail, which also appears once it's rendered. */
+  let image = $derived(thumbs[index] ?? opened);
   /** Numbers each load, so an older one that finishes late is ignored. */
   let loads = 0;
 
@@ -53,7 +56,7 @@
       const [url, t] = await Promise.all([pageImage(jobId, i), pageText(jobId, i)]);
       if (ticket !== loads) return;
       index = i;
-      image = url;
+      opened = url;
       saved = t;
       text = t ?? "";
       message = null;

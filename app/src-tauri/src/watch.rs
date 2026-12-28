@@ -6,20 +6,23 @@
 //! The PDF is used only if the app can't read the `.note`.
 //!
 //! That record is `watched.json` in the app data folder rather than part of the jobs, because
-//! finished jobs can be cleared.
+//! finished jobs can be removed. It also says which job holds the text of a file's pages, which is
+//! kept when the user clears the list.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::app::{App, AppError, Result, lock};
-use crate::jobs::{Job, JobError, Output, sha256, unchanged, write_atomic};
+use crate::jobs::{Job, JobError, Output, Previous, unchanged, write_atomic};
+use crate::models::hex;
 use crate::source::FileType;
 
 /// How often the watch folder is checked.
@@ -67,9 +70,18 @@ impl Stamp {
     }
 }
 
-/// The SHA-256 of a file's content.
+/// The SHA-256 of a file's content, read in parts because a year of notes can be around 1 GB.
 fn hash(path: &Path) -> Result<String, WatchError> {
-    Ok(sha256(&fs::read(path).map_err(io_error(path))?))
+    let mut file = File::open(path).map_err(io_error(path))?;
+    let (mut hash, mut buffer) = (Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex(&hash.finalize())),
+            Ok(length) => hash.update(&buffer[..length]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error(path)(e)),
+        }
+    }
 }
 
 /// The supported files in `dir` and its subfolders, sorted. Hidden files and symbolic links are skipped,
@@ -113,13 +125,17 @@ struct Entry {
     stamp: Stamp,
     /// Empty if the file couldn't be read, so that any content counts as new once it changes.
     sha256: String,
-    /// The latest job made for it, if any.
+    /// The latest job made for it, if any. It holds the text of the pages.
     job: Option<String>,
-    /// The output as the app first wrote it. Later edits, in the app or elsewhere, don't update
-    /// it, so an edited output never matches and is never replaced.
+    /// The job of an earlier version, if this one couldn't be read. A later one can still reuse its
+    /// pages.
+    #[serde(default)]
+    previous: Option<String>,
+    /// The output as the app first wrote it, or as it was when the next version came. An output
+    /// edited elsewhere since doesn't match, and is never replaced.
     output: Option<Output>,
-    /// The output holds edits the user made before it was first written, so it must not be
-    /// replaced even though it matches.
+    /// The output holds text the user corrected in the app. It is replaced only by a version that
+    /// takes over all of that.
     edited: bool,
     /// The first conversion's date, which later ones keep.
     created: Option<String>,
@@ -139,6 +155,7 @@ impl Entry {
             stamp,
             sha256,
             job: None,
+            previous: None,
             output: None,
             edited: false,
             created: None,
@@ -151,17 +168,30 @@ impl Entry {
     /// earlier output, which stays the one for the next version to replace.
     fn finish(&mut self, job: &Job) {
         self.read = !job.has_failed_pages();
-        if job.has_failed_pages() && self.replaces().as_ref().is_some_and(unchanged) {
-            return;
+        if !job.wrote_beside(self.output.as_ref()) {
+            self.output = job.output.clone();
+            self.edited = job.has_corrections();
         }
-        self.output = job.output.clone();
-        self.edited = job.edited;
         self.created.get_or_insert_with(|| job.created.clone());
     }
 
-    /// The output that the file's next version may replace.
-    fn replaces(&self) -> Option<Output> {
-        self.output.clone().filter(|_| !self.edited)
+    /// Notes the job made for this version, and the output it is to replace.
+    fn start(&mut self, job: &Job) {
+        self.job = Some(job.id.clone());
+        self.previous = None;
+        if job.replaces.is_some() {
+            self.output = job.replaces.clone();
+            self.edited |= job.has_corrections();
+        }
+    }
+
+    /// What the job for this version continues from.
+    fn left(&self) -> Previous {
+        Previous {
+            job: self.previous.clone(),
+            output: self.output.clone(),
+            corrected: self.edited,
+        }
     }
 }
 
@@ -256,6 +286,25 @@ impl Record {
             }
             opened => opened,
         }
+    }
+
+    /// The jobs that hold the text of a file's latest version.
+    pub fn jobs(&self) -> Result<HashSet<String>, WatchError> {
+        self.jobs_except("", None)
+    }
+
+    /// Like `jobs`, without those of the file at `source` or with the job `id`.
+    pub fn jobs_except(
+        &self,
+        id: &str,
+        source: Option<&Path>,
+    ) -> Result<HashSet<String>, WatchError> {
+        let record = self.open()?;
+        let kept = record.files.iter().filter(|(path, entry)| {
+            Some(path.as_path()) != source && entry.job.as_deref() != Some(id)
+        });
+        let ids = kept.flat_map(|(_, entry)| [&entry.job, &entry.previous]);
+        Ok(ids.flatten().cloned().collect())
     }
 
     /// Notes the output of a finished job, if it was made for a watched file.
@@ -411,39 +460,40 @@ impl App {
         let (Ok((stamp, sha256)), Ok(mut record), Some(_)) =
             (seen, self.watched.open(), source.to_str())
         else {
-            return self.create_job(source, None, None);
+            return self.create_job(source, None, Previous::default());
         };
         let mut entry = Entry::new(stamp, sha256);
         if let Some(known) = record.files.get(&source) {
             if known.sha256 == entry.sha256 && (known.output.is_some() || self.has_job(known)) {
-                return self.create_job(source, None, None); // another copy, as asked
+                return self.create_job(source, None, Previous::default()); // another copy, as asked
             }
             self.follow_up(&mut entry, known.clone())?;
         }
         if !self.is_covered(&record.files, &source) && self.page_count(&source).is_ok() {
             self.take_over_from_twin(&mut record.files, &source, &mut entry)?;
         }
-        let job = self.create_job(source.clone(), entry.created.clone(), entry.replaces())?;
-        entry.job = Some(job.id.clone());
+        let job = self.create_job(source.clone(), entry.created.clone(), entry.left())?;
+        entry.start(&job);
         record.files.insert(source, entry);
         let _ = record.save();
         Ok(job)
     }
 
     /// Ends the job for a file's earlier version, and has `entry`, its new version, continue from
-    /// what that left.
+    /// what that left. A job that holds the user's edits goes on until its pages are taken over.
     fn follow_up(&self, entry: &mut Entry, mut known: Entry) -> Result<()> {
-        if let Some(id) = &known.job
-            && let Some(job) = self.store.discard(id)?
-        {
-            if !job.is_finished() {
-                // Kept for the user's edits. It writes its own output; the new one goes beside.
-                known.edited = true;
-            } else if !known.output.as_ref().is_some_and(unchanged) {
-                // The record misses this job's output if the app quit right after writing it.
+        let previous = known.job.clone().or(known.previous.take());
+        if let Some(id) = &previous {
+            self.store.discard(id)?;
+            // The record misses what was corrected since the job finished, and the whole output if
+            // the app quit right after writing it.
+            if let Some(job) = self.store.find(id)
+                && job.has_newer_output(known.output.as_ref())
+            {
                 known.finish(&job);
             }
         }
+        entry.previous = entry.previous.take().or(previous);
         entry.output = known.output;
         entry.edited = known.edited;
         entry.created = known.created;
@@ -610,7 +660,7 @@ impl App {
             if known.sha256 == entry.sha256 && !needed_after_all {
                 let job = known.job.clone().filter(|_| moved);
                 let moved_job = match &job {
-                    Some(id) => self.store.relocate(id, path, known.replaces())?,
+                    Some(id) => self.store.relocate(id, path, known.output.clone())?,
                     None => false,
                 };
                 known.stamp = stamp;
@@ -639,8 +689,7 @@ impl App {
             self.take_over_from_twin(&mut record.files, path, &mut entry)?;
         }
 
-        let replaces = entry.replaces();
-        let job = match self.create_job(path.to_owned(), entry.created.clone(), replaces) {
+        let job = match self.create_job(path.to_owned(), entry.created.clone(), entry.left()) {
             Ok(job) => job,
             Err(e) => {
                 // Not a readable file: remembered, so it's tried again only once it changes.
@@ -651,7 +700,7 @@ impl App {
                 return Err(e);
             }
         };
-        entry.job = Some(job.id.clone());
+        entry.start(&job);
         record.files.insert(path.to_owned(), entry);
         // Saved before the job is queued, or every scan would add it again.
         if let Err(e) = record.save() {
@@ -751,6 +800,146 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
+    /// Saves a note or PDF with a page for each letter of `pages`.
+    fn save_pages(path: &Path, pages: &str) {
+        let bytes = match FileType::of(path) {
+            Some(FileType::Note) => crate::note::tests::with_pages(pages),
+            _ => crate::pdf::tests::with_pages(pages),
+        };
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// How many pages the model read, without the self-test's.
+    async fn pages_read(env: &Env) -> usize {
+        env.ollama.received_requests().await.unwrap().len() - 1
+    }
+
+    #[tokio::test]
+    async fn only_the_changed_page_is_read_even_after_clearing() {
+        for name in ["Plan.note", "Plan.pdf"] {
+            let (mut env, inbox) = watching().await;
+            let note = inbox.join(name);
+            save_pages(&note, "abc");
+            scan(&env.app);
+            let first = env.finished().await;
+            env.app
+                .save_page_edit(&first.id, 0, "Fixed.", false)
+                .unwrap();
+            env.app.clear_finished().unwrap();
+            assert!(env.app.list_jobs().unwrap().is_empty());
+            assert_eq!(pages_read(&env).await, 3);
+
+            save_pages(&note, "Xabc");
+            assert!(scan(&env.app));
+            let second = env.finished().await;
+            assert_eq!((second.reused, pages_read(&env).await), (3, 4), "{name}");
+            assert_eq!(second.output.unwrap().path, inbox.join("Plan.md"));
+
+            // By hand, with the corrected page moved.
+            save_pages(&note, "bacX");
+            env.app.add_file(note).unwrap();
+            assert_eq!(env.finished().await.reused, 4);
+            assert_eq!(pages_read(&env).await, 4);
+            let output = fs::read_to_string(inbox.join("Plan.md")).unwrap();
+            assert!(output.contains("## Page 2\n\nFixed."), "{output}");
+            assert!(!inbox.join("Plan-1.md").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_are_reused_after_a_version_that_cannot_be_read() {
+        let (mut env, inbox) = watching().await;
+        let note = inbox.join("Plan.note");
+        save_pages(&note, "ab");
+        scan(&env.app);
+        env.finished().await;
+        env.app.clear_finished().unwrap();
+        fs::write(&note, "noteSN_FILE_VER_20990001").unwrap();
+        assert_eq!(env.app.scan_watch_folder(Duration::ZERO).errors.len(), 1);
+        env.app.clear_finished().unwrap();
+        save_pages(&note, "abc");
+        scan(&env.app);
+        assert_eq!(env.finished().await.reused, 2);
+    }
+
+    #[tokio::test]
+    async fn removing_a_file_deletes_its_text_from_before_a_rename_or_its_note() {
+        let (mut env, inbox) = watching().await;
+        let jobs = env.dir.path().join("data/jobs");
+        let count = || fs::read_dir(&jobs).unwrap().count();
+        save_pages(&inbox.join("Other.pdf"), "x");
+        scan(&env.app);
+        env.finished().await;
+        save_pages(&inbox.join("Plan.pdf"), "ab");
+        scan(&env.app);
+        env.finished().await;
+        env.app.clear_finished().unwrap();
+        fs::rename(inbox.join("Plan.pdf"), inbox.join("Trip.pdf")).unwrap();
+        scan(&env.app);
+        let copy = env.app.add_file(inbox.join("Trip.pdf")).unwrap();
+        env.finished().await;
+        assert_eq!(count(), 3);
+        env.app.remove_job(&copy.id).unwrap();
+        assert_eq!(count(), 1, "only the other file's");
+
+        save_pages(&inbox.join("Twin.pdf"), "ab");
+        scan(&env.app);
+        env.finished().await;
+        save_pages(&inbox.join("Twin.note"), "ab");
+        scan(&env.app);
+        let note = env.finished().await;
+        assert_eq!(count(), 3);
+        env.app.remove_job(&note.id).unwrap();
+        assert_eq!(count(), 1);
+    }
+
+    #[tokio::test]
+    async fn clearing_deletes_no_text_while_the_record_cannot_be_read() {
+        let (mut env, inbox) = watching().await;
+        let note = inbox.join("Plan.note");
+        save_pages(&note, "ab");
+        scan(&env.app);
+        env.finished().await;
+        let path = env.dir.path().join("data/watched.json");
+        let record = fs::read(&path).unwrap();
+        fs::write(&path, "{not json").unwrap();
+        env.app.clear_finished().unwrap();
+        assert!(env.app.list_jobs().unwrap().is_empty());
+        fs::write(&path, record).unwrap();
+        save_pages(&note, "abc");
+        scan(&env.app);
+        assert_eq!(env.finished().await.reused, 2);
+    }
+
+    #[tokio::test]
+    async fn a_removed_job_leaves_no_text_and_its_corrected_output_is_kept() {
+        let (mut env, inbox) = watching().await;
+        let note = inbox.join("Plan.note");
+        save_pages(&note, "ab");
+        scan(&env.app);
+        let first = env.finished().await;
+        env.app
+            .save_page_edit(&first.id, 0, "Fixed.", false)
+            .unwrap();
+        env.app.clear_finished().unwrap();
+        env.app.stop_backend();
+        save_pages(&note, "abc");
+        scan(&env.app);
+        let second = env.app.list_jobs().unwrap().remove(0);
+        env.app.remove_job(&second.id).unwrap();
+        let jobs = env.dir.path().join("data/jobs");
+        assert_eq!(fs::read_dir(&jobs).unwrap().count(), 0);
+
+        env.app.start_backend().await.unwrap();
+        save_pages(&note, "abcd");
+        scan(&env.app);
+        let third = env.finished().await;
+        assert_eq!(third.reused, 0);
+        assert_eq!(third.output.unwrap().path, inbox.join("Plan-1.md"));
+        let kept = fs::read_to_string(inbox.join("Plan.md")).unwrap();
+        assert!(kept.contains("Fixed."));
+    }
+
     fn scan(app: &App) -> bool {
         let scan = app.scan_watch_folder(Duration::ZERO);
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
@@ -777,13 +966,13 @@ mod tests {
     #[tokio::test]
     async fn an_edited_output_is_kept() {
         let (mut env, inbox) = watching().await;
-        save_note(&inbox.join("Plan.pdf"), "1");
+        save_pages(&inbox.join("Plan.pdf"), "ab");
         scan(&env.app);
         let job = env.finished().await;
-        // Edited in the app, which updates the job's own idea of the output.
+        // The page edited in the app then changes.
         env.app.save_page_edit(&job.id, 0, "Fixed.", false).unwrap();
 
-        save_note(&inbox.join("Plan.pdf"), "version 2");
+        save_pages(&inbox.join("Plan.pdf"), "Xb");
         scan(&env.app);
         let beside = inbox.join("Plan-1.md");
         assert_eq!(env.finished().await.output.unwrap().path, beside);
@@ -794,7 +983,7 @@ mod tests {
         );
 
         // From then on, updates replace the new file.
-        save_note(&inbox.join("Plan.pdf"), "the third version");
+        save_pages(&inbox.join("Plan.pdf"), "Xbc");
         scan(&env.app);
         assert_eq!(env.finished().await.output.unwrap().path, beside);
     }
@@ -929,15 +1118,15 @@ mod tests {
         let (mut env, inbox) = watching().await;
         env.app.stop_backend();
         let note = inbox.join("Plan.pdf");
-        save_note(&note, "1");
+        save_pages(&note, "ab");
         scan(&env.app);
         let first = env.app.list_jobs().unwrap().remove(0);
         env.app
             .save_page_edit(&first.id, 0, "Typed.", false)
             .unwrap();
 
-        // The note changes while its first version is still queued.
-        save_note(&note, "version 2");
+        // The edited page changes while its first version is still queued.
+        save_pages(&note, "Xb");
         assert!(scan(&env.app));
         assert_eq!(env.app.list_jobs().unwrap().len(), 2);
         env.app.start_backend().await.unwrap();
@@ -945,7 +1134,7 @@ mod tests {
         let beside = env.finished().await.output.unwrap().path;
         assert_eq!(beside, inbox.join("Plan-1.md"));
 
-        save_note(&note, "the third version");
+        save_pages(&note, "Xbc");
         scan(&env.app);
         assert_eq!(env.finished().await.output.unwrap().path, beside);
         let edited = fs::read_to_string(inbox.join("Plan.md")).unwrap();
@@ -957,7 +1146,7 @@ mod tests {
         let (mut env, inbox) = watching().await;
         env.app.stop_backend();
         let note = inbox.join("Plan.pdf");
-        save_note(&note, "1");
+        save_pages(&note, "ab");
         scan(&env.app);
         let id = env.app.list_jobs().unwrap().remove(0).id;
         env.app.save_page_edit(&id, 0, "Typed.", false).unwrap();
@@ -965,7 +1154,7 @@ mod tests {
         env.finished().await;
         env.app.clear_finished().unwrap();
 
-        save_note(&note, "version 2");
+        save_pages(&note, "Xb");
         scan(&env.app);
         let output = env.finished().await.output.unwrap();
         assert_eq!(output.path, inbox.join("Plan-1.md"));
@@ -1180,7 +1369,9 @@ mod tests {
         let jobs = env.dir.path().join("data/jobs");
         assert_eq!(fs::read_dir(&jobs).unwrap().count(), 2);
         env.app.clear_finished().unwrap();
-        assert_eq!(fs::read_dir(&jobs).unwrap().count(), 0);
+        // The latest one still holds the text of the pages.
+        assert_eq!(fs::read_dir(&jobs).unwrap().count(), 1);
+        assert!(env.app.list_jobs().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1202,7 +1393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = |name: &str| Output {
             path: dir.path().join(name),
-            sha256: sha256(b"text"),
+            sha256: crate::jobs::sha256(b"text"),
         };
         fs::write(dir.path().join("Plan.md"), "text").unwrap();
         let mut job: Job = serde_json::from_value(serde_json::json!({
@@ -1217,6 +1408,7 @@ mod tests {
         entry.finish(&job);
         assert_eq!(entry.output, Some(output("Plan.md")), "the first one");
 
+        job.replaces = Some(output("Plan.md"));
         job.output = Some(output("Plan-1.md"));
         entry.finish(&job);
         assert_eq!(entry.output, Some(output("Plan.md")));

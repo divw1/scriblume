@@ -4,9 +4,15 @@
 //! `<id>/job.json` (the [`Job`]), `<id>/pages/NNN.png` and `<id>/pages/NNN.md`, numbered from 001,
 //! and until the job is finished `<id>/source.pdf` or `source.note`, a copy of the file: the
 //! original may change or move meanwhile.
+//!
+//! A job also serves as the memory of its file's pages. The next version of the file takes over the
+//! text of the pages that look the same, so the latest job of each file is kept, hidden and without
+//! its images, when the user clears the list.
+//!
 //! A single [`Worker`] processes jobs in order, one page at a time, because the GPU is the
 //! bottleneck.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -67,8 +73,19 @@ pub struct NewJob {
     pub render_px: u32,
     /// `YYYY-MM-DD`, for the frontmatter.
     pub created: String,
-    /// An earlier output of the same file, to be replaced unless it was changed since.
-    pub replaces: Option<Output>,
+    pub previous: Previous,
+}
+
+/// What the file's earlier version left.
+#[derive(Clone, Debug, Default)]
+pub struct Previous {
+    /// The job whose pages to reuse, listed or not.
+    pub job: Option<String>,
+    /// The output to replace, unless it was changed outside the app or holds corrections that the
+    /// new version has no place for.
+    pub output: Option<Output>,
+    /// That output holds corrections. Without the job, there is no telling which.
+    pub corrected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,20 +98,31 @@ pub struct Job {
     pub model: String,
     pub render_px: u32,
     pub created: String,
-    /// See [`NewJob::replaces`]. Jobs saved by older versions don't have it.
+    /// An earlier output of the same file, to be replaced unless it was changed since. Jobs saved
+    /// by older versions don't have it.
     #[serde(default)]
     pub replaces: Option<Output>,
-    /// The user has saved text for a page, so the job holds work that can't be redone. Jobs
-    /// saved by older versions don't say, so they count as edited.
+    /// The user has saved text for a page of this very job, so it holds work that can't be redone.
+    /// Jobs saved by older versions don't say, so they count as edited.
     #[serde(default = "yes")]
     pub edited: bool,
-    /// A newer version of the file took this job's place. It is no longer listed or processed,
-    /// but kept until [`JobStore::purge`], as the user may be editing it. Saving an edit brings
-    /// it back.
+    /// A newer version of the file took this job's place, or the user cleared it. It is no longer
+    /// listed or processed, but kept until [`JobStore::purge`], as the user may be editing it and
+    /// the file's next version may reuse its pages. Saving an edit brings it back.
     #[serde(default)]
     pub replaced: bool,
     /// One entry per page, in order.
     pub pages: Vec<PageState>,
+    /// What each page looks like, or `None` if it couldn't be read. Empty for jobs saved by older
+    /// versions, whose pages can't be reused.
+    #[serde(default)]
+    pub fingerprints: Vec<Option<String>>,
+    /// The indexes of the pages with text saved by the user, here or in an earlier version.
+    #[serde(default)]
+    pub corrected: BTreeSet<usize>,
+    /// How many pages took over their text from the file's earlier version.
+    #[serde(default)]
+    pub reused: usize,
     /// Why the job stopped before finishing, such as an unreachable backend. Resuming clears it.
     pub paused: Option<String>,
     /// Set once every page is done or failed and the output file is written.
@@ -116,6 +144,26 @@ impl Job {
             .parse::<u128>()
             .unwrap_or_default()
             .div_euclid(1_000_000) as u64
+    }
+
+    /// Whether a page has text saved by the user, here or in an earlier version.
+    pub fn has_corrections(&self) -> bool {
+        self.edited || !self.corrected.is_empty()
+    }
+
+    /// Whether the job wrote its output beside `known`, the file's output so far, because pages
+    /// failed. That one then stays the output to replace.
+    pub fn wrote_beside(&self, known: Option<&Output>) -> bool {
+        self.has_failed_pages() && self.replaces.is_some() && known.is_some_and(unchanged)
+    }
+
+    /// Whether the job wrote something that `known`, the file's output so far, misses. The same
+    /// content isn't news: `known` may say where the file was moved.
+    pub fn has_newer_output(&self, known: Option<&Output>) -> bool {
+        let sha256 = |output: &Output| output.sha256.clone();
+        self.is_finished()
+            && self.output.as_ref().map(sha256) != known.map(sha256)
+            && !self.wrote_beside(known)
     }
 
     pub fn has_failed_pages(&self) -> bool {
@@ -167,15 +215,19 @@ impl JobStore {
         }
     }
 
-    pub fn create(&self, new: NewJob, page_count: usize) -> Result<Job, JobError> {
-        let _guard = self.lock();
+    /// Creates a job from a copy of the file, with the text of the pages that `fingerprints` shows
+    /// to be the same as in the previous job. The others are left to read.
+    pub fn create(
+        &self,
+        new: NewJob,
+        fingerprints: impl FnOnce(&Path) -> Result<Vec<Option<String>>, SourceError>,
+    ) -> Result<Job, JobError> {
         let output_dir = match new.output_dir {
             Some(dir) => dir,
             None => new.source.parent().unwrap_or(Path::new("")).to_owned(),
         };
-        let id = self.new_job_dir()?;
-        let job = Job {
-            id,
+        let mut job = Job {
+            id: self.new_job_dir()?,
             source: new.source,
             output_dir,
             format: new.format,
@@ -183,24 +235,101 @@ impl JobStore {
             model: new.model,
             render_px: new.render_px,
             created: new.created,
-            replaces: new.replaces,
+            replaces: None,
             edited: false,
             replaced: false,
-            pages: vec![PageState::Pending; page_count],
+            pages: Vec::new(),
+            fingerprints: Vec::new(),
+            corrected: BTreeSet::new(),
+            reused: 0,
             paused: None,
             output: None,
         };
-        let pages = self.job_dir(&job.id).join("pages");
-        let created = fs::create_dir(&pages)
-            .map_err(io_error(&pages))
-            .and_then(|()| {
-                fs::copy(&job.source, self.source_copy(&job)).map_err(io_error(&job.source))
-            })
-            .and_then(|_| self.write(&job));
+        let created = self.fill(&mut job, new.previous, fingerprints);
         if created.is_err() {
             let _ = fs::remove_dir_all(self.job_dir(&job.id));
         }
         created.map(|()| job)
+    }
+
+    fn fill(
+        &self,
+        job: &mut Job,
+        previous: Previous,
+        fingerprints: impl FnOnce(&Path) -> Result<Vec<Option<String>>, SourceError>,
+    ) -> Result<(), JobError> {
+        let pages = self.job_dir(&job.id).join("pages");
+        fs::create_dir(&pages).map_err(io_error(&pages))?;
+        let copy = self.source_copy(job);
+        fs::copy(&job.source, &copy).map_err(io_error(&job.source))?;
+        // Taken from the copy, so they can't belong to another version than the pages read. Not
+        // under the lock: for a long PDF this takes seconds.
+        job.fingerprints = fingerprints(&copy)?;
+        job.pages = vec![PageState::Pending; job.fingerprints.len()];
+
+        let _guard = self.lock();
+        let old = previous.job.and_then(|id| self.read(&id).ok());
+        let replaceable = match &old {
+            None => !previous.corrected,
+            Some(old) => {
+                self.reuse_pages(job, old) && (old.is_finished() || old.replaces.is_some())
+            }
+        };
+        // The old job may have finished since `previous` was put together.
+        let output = match old {
+            Some(old) if old.has_newer_output(previous.output.as_ref()) => old.output,
+            _ => previous.output,
+        };
+        job.replaces = output.filter(|_| replaceable);
+        self.write(job)
+    }
+
+    /// Gives `job` the text of the pages of `old` that look the same. Returns whether that includes
+    /// everything the user corrected; if so and `old` is unfinished, `job` takes its place.
+    fn reuse_pages(&self, job: &mut Job, old: &Job) -> bool {
+        let usable = |i: &usize| {
+            old.pages.get(*i) == Some(&PageState::Done)
+                && (old.corrected.contains(i) || old.model == job.model)
+        };
+        let mut used = BTreeSet::new();
+        for index in 0..job.pages.len() {
+            let Some(fingerprint) = &job.fingerprints[index] else {
+                continue;
+            };
+            let same: Vec<usize> = (0..old.fingerprints.len())
+                .filter(|i| old.fingerprints[*i].as_ref() == Some(fingerprint))
+                .filter(usable)
+                .collect();
+            // Pages that look the same, such as blank ones, are paired in order.
+            let Some(&from) = same.iter().find(|i| !used.contains(*i)).or(same.first()) else {
+                continue;
+            };
+            let file = |job: &Job, index, ext| self.page_file(&job.id, index, ext);
+            if fs::copy(file(old, from, "md"), file(job, index, "md")).is_err() {
+                // The page is read again, over whatever was copied.
+                let _ = fs::remove_file(file(job, index, "md"));
+                continue;
+            }
+            // For the review view. Files are only ever replaced, so sharing one is safe.
+            let (image, new_image) = (file(old, from, "png"), file(job, index, "png"));
+            if fs::hard_link(&image, &new_image).is_err() && image.exists() {
+                let _ = fs::copy(&image, &new_image);
+            }
+            used.insert(from);
+            job.pages[index] = PageState::Done;
+            job.reused += 1;
+            if old.corrected.contains(&from) {
+                job.corrected.insert(index);
+            }
+        }
+        // An older version of the app didn't note which pages were edited.
+        let all = used.is_superset(&old.corrected) && !(old.edited && old.corrected.is_empty());
+        if all && !old.is_finished() && !old.replaced {
+            let mut old = old.clone();
+            old.replaced = true;
+            let _ = self.write(&old); // otherwise both are finished
+        }
+        all
     }
 
     pub fn load(&self, id: &str) -> Result<Job, JobError> {
@@ -230,6 +359,12 @@ impl JobStore {
         Ok(ids.iter().filter_map(|id| self.read(id).ok()).collect())
     }
 
+    /// The job with this id, listed or not, if it can be read.
+    pub fn find(&self, id: &str) -> Option<Job> {
+        let _guard = self.lock();
+        self.read(id).ok()
+    }
+
     /// Deletes the job's folder. The output file stays.
     pub fn remove(&self, id: &str) -> Result<(), JobError> {
         let _guard = self.lock();
@@ -257,13 +392,13 @@ impl JobStore {
         Ok(None)
     }
 
-    /// Points an unfinished job at its file's new place, and at the output to replace there.
-    /// Returns whether there was such a job.
+    /// Points an unfinished job at its file's new place, and at `output` there if it was to replace
+    /// that. Returns whether there was such a job.
     pub fn relocate(
         &self,
         id: &str,
         source: &Path,
-        replaces: Option<Output>,
+        output: Option<Output>,
     ) -> Result<bool, JobError> {
         let _guard = self.lock();
         let mut job = match self.read_current(id) {
@@ -277,28 +412,56 @@ impl JobStore {
             job.output_dir = source.parent().unwrap_or(Path::new("")).to_owned();
         }
         job.source = source.to_owned();
-        job.replaces = replaces;
+        job.replaces = output.filter(|_| job.replaces.is_some());
         self.write(&job)?;
         Ok(true)
     }
 
-    /// Deletes the replaced jobs. Only for when none can be open in the review view.
-    pub fn purge(&self) -> Result<(), JobError> {
+    /// Deletes the replaced jobs, except those in `keep`. Only for when none can be open in the
+    /// review view.
+    pub fn purge(&self, keep: &HashSet<String>) -> Result<(), JobError> {
         let _guard = self.lock();
-        for job in self.read_all()?.iter().filter(|job| job.replaced) {
-            let dir = self.job_dir(&job.id);
-            fs::remove_dir_all(&dir).map_err(io_error(&dir))?;
+        for job in self.read_all()? {
+            if job.replaced && !keep.contains(&job.id) {
+                let dir = self.job_dir(&job.id);
+                fs::remove_dir_all(&dir).map_err(io_error(&dir))?;
+            }
         }
         Ok(())
     }
 
-    /// Removes every finished job.
-    pub fn clear_finished(&self) -> Result<(), JobError> {
-        self.purge()?;
+    /// Takes every finished job off the list and deletes its images. The text stays until
+    /// [`JobStore::purge`].
+    pub fn hide_finished(&self) -> Result<(), JobError> {
         for job in self.list()?.iter().filter(|job| job.is_finished()) {
-            self.remove(&job.id)?;
+            self.update(&job.id, |job| job.replaced = true)?;
+            for index in 0..job.pages.len() {
+                let _ = fs::remove_file(self.page_file(&job.id, index, "png"));
+            }
         }
         Ok(())
+    }
+
+    /// Deletes the job folders left by quitting while a file was being added, which hold a copy of
+    /// it. Not recent ones: another running copy of the app may be filling them.
+    pub fn remove_incomplete(&self) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let hour_ago = now
+            .unwrap_or_default()
+            .as_nanos()
+            .saturating_sub(3_600_000_000_000);
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let created = entry
+                .file_name()
+                .to_str()
+                .and_then(|id| id.parse::<u128>().ok());
+            let dir = entry.path();
+            if created.is_some_and(|created| created < hour_ago)
+                && matches!(dir.join(JOB_FILE).try_exists(), Ok(false))
+            {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
     }
 
     /// The page image at zero-based `index`, once rendered.
@@ -345,6 +508,7 @@ impl JobStore {
         write_atomic(&self.page_file(id, index, "md"), text.as_bytes())?;
         job.pages[index] = PageState::Done;
         job.edited = true;
+        job.corrected.insert(index);
         if job.replaced {
             job.replaced = false;
             job.replaces = None;
@@ -663,8 +827,9 @@ impl Worker {
 
     /// Creates a job for a file and queues it.
     pub fn add(&self, new: NewJob) -> Result<Job, JobError> {
-        let page_count = self.renderer.page_count(&new.source)?;
-        let job = self.store.create(new, page_count)?;
+        let job = self
+            .store
+            .create(new, |file| self.renderer.fingerprints(file))?;
         self.enqueue(&job.id);
         Ok(job)
     }
@@ -735,6 +900,10 @@ impl Run {
 
     /// Processes the job's pending pages in order, then writes the output file.
     async fn pages(&self, id: &str) -> Result<(), JobError> {
+        let job = self.store.load(id)?;
+        if job.paused.is_none() && !job.is_finished() {
+            self.add_missing_images(&job).await?;
+        }
         loop {
             let job = self.store.load(id)?;
             if job.paused.is_some() || job.is_finished() {
@@ -751,6 +920,45 @@ impl Run {
         }
     }
 
+    /// Renders the reused pages whose image was cleared, for the review view. A page can do without.
+    async fn add_missing_images(&self, job: &Job) -> Result<(), JobError> {
+        let mut added = false;
+        for (index, page) in job.pages.iter().enumerate() {
+            if job.reused > 0
+                && *page == PageState::Done
+                && !self.store.page_file(&job.id, index, "png").exists()
+            {
+                added |= self.render(job, index).await?.is_ok();
+            }
+        }
+        if added {
+            (self.notify)(&self.store.load(&job.id)?);
+        }
+        Ok(())
+    }
+
+    /// Renders and saves a page's image. Or, as the inner error, says how the page went instead.
+    async fn render(&self, job: &Job, index: usize) -> Result<Result<Vec<u8>, Outcome>, JobError> {
+        let renderer = self.renderer.clone();
+        let mut source = self.store.source_copy(job);
+        if !source.exists() {
+            source = job.source.clone(); // a job from an older version
+        }
+        let px = job.render_px;
+        let rendered =
+            tokio::task::spawn_blocking(move || renderer.render(source, index, px)).await;
+        Ok(match rendered {
+            Ok(Ok(png)) => {
+                self.store.save_image(&job.id, index, &png)?;
+                Ok(png)
+            }
+            // The file was moved, deleted or replaced: no page will render.
+            Ok(Err(e)) if e.affects_all_pages() => Err(Outcome::Pause(e.to_string())),
+            Ok(Err(e)) => Err(Outcome::Failed(e.to_string())),
+            Err(panic) => Err(Outcome::Failed(panic.to_string())),
+        })
+    }
+
     /// Render → OCR (retried once) → line merging → saved. Reuses an image or text saved before
     /// a crash.
     async fn page(&self, job: &Job, index: usize) -> Result<Outcome, JobError> {
@@ -759,28 +967,10 @@ impl Run {
         }
         let png = match fs::read(self.store.page_file(&job.id, index, "png")) {
             Ok(png) => png,
-            Err(_) => {
-                let renderer = self.renderer.clone();
-                let mut source = self.store.source_copy(job);
-                if !source.exists() {
-                    source = job.source.clone(); // a job from an older version
-                }
-                let px = job.render_px;
-                let rendered =
-                    tokio::task::spawn_blocking(move || renderer.render(source, index, px)).await;
-                match rendered {
-                    Ok(Ok(png)) => {
-                        self.store.save_image(&job.id, index, &png)?;
-                        png
-                    }
-                    // The file was moved, deleted or replaced: no page will render.
-                    Ok(Err(e)) if e.affects_all_pages() => {
-                        return Ok(Outcome::Pause(e.to_string()));
-                    }
-                    Ok(Err(e)) => return Ok(Outcome::Failed(e.to_string())),
-                    Err(panic) => return Ok(Outcome::Failed(panic.to_string())),
-                }
-            }
+            Err(_) => match self.render(job, index).await? {
+                Ok(png) => png,
+                Err(outcome) => return Ok(outcome),
+            },
         };
         let mut result = self.ocr.ocr_page(&png).await;
         if matches!(&result, Err(e) if !pauses(e)) {
@@ -872,12 +1062,54 @@ mod tests {
                 model: "fake".into(),
                 render_px: 256,
                 created: "2026-12-20".into(),
-                replaces: None,
+                previous: Previous::default(),
             }
         }
 
         fn output(&self) -> PathBuf {
             self.dir.path().join("Notes.md")
+        }
+
+        /// A job whose pages match no others.
+        fn create(&self, new: NewJob, page_count: usize) -> Job {
+            let unknown = |_: &Path| Ok(vec![None; page_count]);
+            self.store.create(new, unknown).unwrap()
+        }
+
+        /// A job after `previous`, with a page for each letter of `pages`: pages with the same one
+        /// look the same.
+        fn next(&self, previous: Option<&Job>, pages: &str) -> Job {
+            let mut new = self.new_job();
+            if let Some(job) = previous {
+                new.previous = Previous {
+                    job: Some(job.id.clone()),
+                    output: job.output.clone(),
+                    corrected: job.has_corrections(),
+                };
+            }
+            self.create_with(new, pages)
+        }
+
+        fn create_with(&self, new: NewJob, pages: &str) -> Job {
+            let known = |_: &Path| Ok(pages.chars().map(|c| Some(c.to_string())).collect());
+            self.store.create(new, known).unwrap()
+        }
+
+        /// Records "<letter><tag>" as the text of every page still to be read, as the worker would,
+        /// and writes the output. Returns the job and how many pages that were.
+        fn read(&self, job: &Job, tag: &str) -> (Job, usize) {
+            let pending = |i: &usize| job.pages[*i] == PageState::Pending;
+            let pending: Vec<usize> = (0..job.pages.len()).filter(pending).collect();
+            for &i in &pending {
+                let text = format!("{}{tag}", job.fingerprints[i].as_ref().unwrap());
+                self.store.record(&job.id, i, Outcome::Text(text)).unwrap();
+            }
+            (self.store.write_output(&job.id).unwrap(), pending.len())
+        }
+
+        fn texts(&self, job: &Job) -> Vec<String> {
+            let text = |i| self.store.page_text(&job.id, i).unwrap();
+            (0..job.pages.len()).filter_map(text).collect()
         }
 
         /// Starts a worker whose updates arrive on the returned channel.
@@ -895,6 +1127,13 @@ mod tests {
             let (worker, mut updates) = self.worker(FakeOcr::ok());
             worker.add(self.new_job()).unwrap();
             until(&mut updates, Job::is_finished).await
+        }
+    }
+
+    fn replacing(output: Option<Output>) -> Previous {
+        Previous {
+            output,
+            ..Previous::default()
         }
     }
 
@@ -1043,7 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn a_job_reads_the_pdf_as_it_was_when_added() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 2).unwrap();
+        let job = env.create(env.new_job(), 2);
         fs::write(&job.source, "something else").unwrap();
         let (_worker, mut updates) = env.worker(FakeOcr::ok());
 
@@ -1055,7 +1294,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_source_pdf_pauses_a_job_without_a_copy() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 2).unwrap();
+        let job = env.create(env.new_job(), 2);
         fs::remove_file(&job.source).unwrap();
         fs::remove_file(env.store.source_copy(&job)).unwrap();
         let ocr = FakeOcr::ok();
@@ -1069,7 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn a_job_that_cannot_be_saved_does_not_stop_the_others() {
         let env = Env::new();
-        let stuck = env.store.create(env.new_job(), 2).unwrap();
+        let stuck = env.create(env.new_job(), 2);
         // A folder where the temporary job file goes makes every save of this job fail.
         fs::create_dir(env.store.job_dir(&stuck.id).join("job.json.tmp")).unwrap();
         let (worker, mut updates) = env.worker(FakeOcr::ok());
@@ -1103,7 +1342,7 @@ mod tests {
     async fn text_saved_before_a_crash_is_not_read_again() {
         // A crash between saving a page's text and updating job.json.
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 2).unwrap();
+        let job = env.create(env.new_job(), 2);
         fs::write(env.store.page_file(&job.id, 0, "md"), "Text 1.").unwrap();
 
         let ocr = FakeOcr::new(|_| Some(Ok("Text 2.".into())));
@@ -1130,10 +1369,10 @@ mod tests {
         let env = Env::new();
         let write = |text: &str, replaces: Option<Output>| {
             let new = NewJob {
-                replaces,
+                previous: replacing(replaces),
                 ..env.new_job()
             };
-            let job = env.store.create(new, 1).unwrap();
+            let job = env.create(new, 1);
             fs::write(env.store.page_file(&job.id, 0, "md"), text).unwrap();
             env.store.write_output(&job.id).unwrap().output.unwrap()
         };
@@ -1153,10 +1392,10 @@ mod tests {
 
         // Neither does a job with a failed page: the earlier text may be all there is.
         let new = NewJob {
-            replaces: Some(second.clone()),
+            previous: replacing(Some(second.clone())),
             ..env.new_job()
         };
-        let job = env.store.create(new, 1).unwrap();
+        let job = env.create(new, 1);
         let failed = Outcome::Failed("timed out".into());
         env.store.record(&job.id, 0, failed).unwrap();
         let output = env.store.write_output(&job.id).unwrap().output.unwrap();
@@ -1165,11 +1404,11 @@ mod tests {
 
         // Another format can't replace it either.
         let text = NewJob {
-            replaces: Some(second),
+            previous: replacing(Some(second)),
             format: Format::Text,
             ..env.new_job()
         };
-        let job = env.store.create(text, 1).unwrap();
+        let job = env.create(text, 1);
         let output = env.store.write_output(&job.id).unwrap().output.unwrap();
         assert_eq!(output.path, env.dir.path().join("Notes.txt"));
     }
@@ -1266,7 +1505,7 @@ mod tests {
     #[test]
     fn an_edit_made_during_ocr_is_kept() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 1).unwrap();
+        let job = env.create(env.new_job(), 1);
         env.store
             .save_page_edit(&job.id, 0, "Typed.", false)
             .unwrap();
@@ -1284,7 +1523,7 @@ mod tests {
     #[test]
     fn a_removed_job_gets_no_more_files() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 1).unwrap();
+        let job = env.create(env.new_job(), 1);
         env.store.remove(&job.id).unwrap();
         assert!(matches!(
             env.store.save_image(&job.id, 0, b"png"),
@@ -1300,7 +1539,7 @@ mod tests {
     #[test]
     fn a_failed_output_write_leaves_no_file() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 1).unwrap();
+        let job = env.create(env.new_job(), 1);
         fs::write(env.store.page_file(&job.id, 0, "md"), "Text.").unwrap();
         fs::create_dir(env.store.job_dir(&job.id).join("job.json.tmp")).unwrap();
         assert!(env.store.write_output(&job.id).is_err());
@@ -1310,7 +1549,7 @@ mod tests {
     #[test]
     fn editing_a_failed_page_marks_it_done() {
         let env = Env::new();
-        let job = env.store.create(env.new_job(), 1).unwrap();
+        let job = env.create(env.new_job(), 1);
         env.store
             .update(&job.id, |job| {
                 job.pages[0] = PageState::Failed { reason: "x".into() }
@@ -1329,11 +1568,291 @@ mod tests {
     }
 
     #[test]
+    fn only_new_and_changed_pages_are_read() {
+        for (pages, reads, texts) in [
+            ("abc", 0, "a1 b1 c1"),
+            ("abcd", 1, "a1 b1 c1 d2"), // added
+            ("aXc", 1, "a1 X2 c1"),     // changed
+            ("ac", 0, "a1 c1"),         // removed
+            ("Xabc", 1, "X2 a1 b1 c1"), // inserted
+            ("cab", 0, "c1 a1 b1"),     // reordered
+            ("abca", 0, "a1 b1 c1 a1"), // duplicated
+        ] {
+            let env = Env::new();
+            let (first, _) = env.read(&env.next(None, "abc"), "1");
+            let second = env.next(Some(&first), pages);
+            assert_eq!(second.reused, pages.len() - reads, "{pages}");
+            let (second, read) = env.read(&second, "2");
+            assert_eq!(read, reads, "{pages}");
+            assert_eq!(env.texts(&second).join(" "), texts);
+            assert_eq!(second.output.unwrap().path, env.output(), "{pages}");
+        }
+    }
+
+    #[test]
+    fn pages_that_look_the_same_keep_their_own_text() {
+        let env = Env::new();
+        let (first, _) = env.read(&env.next(None, "aba"), "1");
+        env.store
+            .save_page_edit(&first.id, 2, "last", false)
+            .unwrap();
+        let first = env.store.load(&first.id).unwrap();
+        let second = env.next(Some(&first), "Xaba");
+        let (second, _) = env.read(&second, "2");
+        assert_eq!(env.texts(&second), ["X2", "a1", "b1", "last"]);
+        assert_eq!(second.corrected, [3].into());
+    }
+
+    #[test]
+    fn pages_that_failed_or_have_no_fingerprint_are_read_again() {
+        let env = Env::new();
+        let first = env.next(None, "ab");
+        let failed = Outcome::Failed("timed out".into());
+        env.store.record(&first.id, 0, failed).unwrap();
+        let read = Outcome::Text("b1".into());
+        env.store.record(&first.id, 1, read).unwrap();
+        let first = env.store.write_output(&first.id).unwrap();
+        let second = env.next(Some(&first), "ab");
+        assert_eq!(second.pages, [PageState::Pending, PageState::Done]);
+
+        let new = |job: &Job| NewJob {
+            previous: Previous {
+                job: Some(job.id.clone()),
+                ..Previous::default()
+            },
+            ..env.new_job()
+        };
+        let unknown = env.create(new(&second), 2);
+        assert_eq!(unknown.reused, 0);
+        env.store
+            .record(&unknown.id, 0, Outcome::Text("?".into()))
+            .unwrap();
+        assert_eq!(env.create(new(&unknown), 2).reused, 0);
+    }
+
+    #[test]
+    fn corrections_carry_over_or_the_output_is_kept() {
+        for (pages, carries_over) in [("abX", true), ("ba", true), ("bc", false), ("Xbc", false)] {
+            let env = Env::new();
+            let (first, _) = env.read(&env.next(None, "abc"), "1");
+            let first = env
+                .store
+                .save_page_edit(&first.id, 0, "Fixed.", false)
+                .unwrap();
+            let (second, _) = env.read(&env.next(Some(&first), pages), "2");
+            let output = fs::read_to_string(env.output()).unwrap();
+            assert!(output.contains("Fixed."), "{pages}");
+            let replaced = second.output.as_ref().unwrap().path == env.output();
+            assert_eq!(replaced, carries_over, "{pages}");
+            // And on to the version after that.
+            if carries_over {
+                assert!(!second.edited && second.has_corrections());
+                let (third, _) = env.read(&env.next(Some(&second), "Za"), "3");
+                assert_eq!(env.texts(&third), ["Z3", "Fixed."]);
+                assert_eq!(third.output.unwrap().path, env.output());
+            }
+        }
+    }
+
+    #[test]
+    fn an_output_changed_elsewhere_is_never_replaced() {
+        let env = Env::new();
+        let (first, _) = env.read(&env.next(None, "ab"), "1");
+        let first = env
+            .store
+            .save_page_edit(&first.id, 0, "Fixed.", false)
+            .unwrap();
+        fs::write(env.output(), "Mine.").unwrap();
+        let (second, _) = env.read(&env.next(Some(&first), "abc"), "2");
+        assert_eq!(
+            second.output.unwrap().path,
+            env.dir.path().join("Notes-1.md")
+        );
+        assert_eq!(fs::read_to_string(env.output()).unwrap(), "Mine.");
+    }
+
+    #[test]
+    fn corrections_the_new_version_cannot_find_protect_the_output() {
+        // The job was removed, or is from an older version of the app.
+        for removed in [true, false] {
+            let env = Env::new();
+            let (first, _) = env.read(&env.next(None, "ab"), "1");
+            let first = env
+                .store
+                .save_page_edit(&first.id, 0, "Fixed.", false)
+                .unwrap();
+            if removed {
+                env.store.remove(&first.id).unwrap();
+            } else {
+                let change = |job: &mut Job| {
+                    job.fingerprints.clear();
+                    job.corrected.clear();
+                };
+                env.store.update(&first.id, change).unwrap();
+            }
+            let second = env.next(Some(&first), "ab");
+            assert_eq!((second.reused, second.replaces), (0, None));
+        }
+    }
+
+    #[test]
+    fn another_model_reads_all_but_the_corrected_pages() {
+        let env = Env::new();
+        let (first, _) = env.read(&env.next(None, "abc"), "1");
+        let first = env
+            .store
+            .save_page_edit(&first.id, 1, "Fixed.", false)
+            .unwrap();
+        let new = NewJob {
+            model: "other".into(),
+            render_px: 128,
+            previous: Previous {
+                job: Some(first.id),
+                output: first.output,
+                corrected: true,
+            },
+            ..env.new_job()
+        };
+        let (second, read) = env.read(&env.create_with(new, "abc"), "2");
+        assert_eq!(read, 2);
+        assert_eq!(env.texts(&second), ["a2", "Fixed.", "c2"]);
+        assert_eq!(second.output.unwrap().path, env.output());
+    }
+
+    #[test]
+    fn a_new_version_continues_from_an_unfinished_one() {
+        let env = Env::new();
+        let first = env.next(None, "abc");
+        env.store
+            .record(&first.id, 0, Outcome::Text("a1".into()))
+            .unwrap();
+        env.store
+            .save_page_edit(&first.id, 1, "Typed.", false)
+            .unwrap();
+        let first = env.store.load(&first.id).unwrap();
+
+        // Kept as long as something typed would get lost.
+        assert_eq!(env.next(Some(&first), "acd").reused, 1);
+        assert!(env.store.load(&first.id).is_ok());
+
+        let second = env.next(Some(&first), "abcd");
+        assert!(matches!(
+            env.store.load(&first.id),
+            Err(JobError::NotFound(_))
+        ));
+        let (second, read) = env.read(&second, "2");
+        assert_eq!(read, 2);
+        assert_eq!(env.texts(&second), ["a1", "Typed.", "c2", "d2"]);
+    }
+
+    #[test]
+    fn an_unfinished_version_that_lost_corrections_does_not_pass_on_the_output() {
+        let env = Env::new();
+        let (first, _) = env.read(&env.next(None, "ab"), "1");
+        let first = env
+            .store
+            .save_page_edit(&first.id, 0, "Fixed.", false)
+            .unwrap();
+        let second = env.next(Some(&first), "bc");
+        assert_eq!(second.replaces, None);
+        let new = NewJob {
+            previous: Previous {
+                job: Some(second.id),
+                output: first.output,
+                corrected: true,
+            },
+            ..env.new_job()
+        };
+        assert_eq!(env.create_with(new, "bcd").replaces, None);
+    }
+
+    #[tokio::test]
+    async fn reused_pages_work_with_real_files_and_after_clearing() {
+        let env = Env::new();
+        let first = env.finished_job().await;
+        env.store.hide_finished().unwrap();
+        assert!(env.store.list().unwrap().is_empty());
+        assert!(!env.store.page_image(&first.id, 0).unwrap().exists());
+
+        // Quits before the worker gets to it.
+        let mut new = env.new_job();
+        new.previous.job = Some(first.id);
+        new.previous.output = first.output;
+        let fingerprints = |file: &Path| renderer().fingerprints(file);
+        let second = env.store.create(new, fingerprints).unwrap();
+        env.store.purge(&HashSet::new()).unwrap();
+
+        let ocr = FakeOcr::ok();
+        let (_worker, mut updates) = env.worker(ocr.clone());
+        let job = until(&mut updates, Job::is_finished).await;
+        assert_eq!((job.id, job.reused, ocr.calls()), (second.id.clone(), 2, 0));
+        assert_eq!(fs::read_to_string(env.output()).unwrap(), BOTH_PAGES);
+        assert!(env.store.page_image(&second.id, 1).unwrap().is_file());
+    }
+
+    #[tokio::test]
+    async fn cleared_images_are_back_before_the_first_page_is_read() {
+        let env = Env::new();
+        let first = env.finished_job().await;
+        env.store.hide_finished().unwrap();
+        let mut new = env.new_job();
+        new.previous.job = Some(first.id);
+        let changed = |file: &Path| {
+            let mut found = renderer().fingerprints(file)?;
+            found[0] = Some("changed".into());
+            Ok(found)
+        };
+        let second = env.store.create(new, changed).unwrap();
+        let (_worker, mut updates) = env.worker(FakeOcr::new(|_| None)); // never answers
+        let job = until(&mut updates, |_| true).await;
+        assert_eq!(job.pages, [PageState::Pending, PageState::Done]);
+        assert!(env.store.page_image(&second.id, 1).unwrap().is_file());
+    }
+
+    #[test]
+    fn an_output_written_while_the_next_version_is_added_is_replaced() {
+        let env = Env::new();
+        let first = env.next(None, "ab");
+        env.store
+            .save_page_edit(&first.id, 0, "Fixed.", false)
+            .unwrap();
+        let first = env.store.load(&first.id).unwrap();
+        let mut new = env.new_job();
+        new.previous.job = Some(first.id.clone());
+        let finishes_meanwhile = |_: &Path| {
+            env.read(&first, "1");
+            Ok(["a", "b", "c"].map(|c| Some(c.to_owned())).into())
+        };
+        let second = env.store.create(new, finishes_meanwhile).unwrap();
+        let (second, _) = env.read(&second, "2");
+        assert_eq!(second.output.unwrap().path, env.output());
+        assert_eq!(
+            env.texts(&env.store.list().unwrap()[0]),
+            ["Fixed.", "b1", "c2"]
+        );
+    }
+
+    #[test]
+    fn folders_of_jobs_never_completed_are_deleted_once_old() {
+        let env = Env::new();
+        let kept = env.create(env.new_job(), 1);
+        let recent = env.store.new_job_dir().unwrap();
+        for old in ["1", "other"] {
+            fs::create_dir(env.dir.path().join("jobs").join(old)).unwrap();
+        }
+        env.store.remove_incomplete();
+        let left = fs::read_dir(env.dir.path().join("jobs")).unwrap();
+        let mut left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, [kept.id.as_str(), recent.as_str(), "other"]);
+    }
+
+    #[test]
     fn list_remove_and_clear_finished() {
         let env = Env::new();
-        let a = env.store.create(env.new_job(), 1).unwrap();
-        let b = env.store.create(env.new_job(), 1).unwrap();
-        let c = env.store.create(env.new_job(), 1).unwrap();
+        let a = env.create(env.new_job(), 1);
+        let b = env.create(env.new_job(), 1);
+        let c = env.create(env.new_job(), 1);
         fs::create_dir(env.dir.path().join("jobs/1")).unwrap(); // a crashed create
         let ids = |store: &JobStore| -> Vec<String> {
             store
@@ -1360,7 +1879,9 @@ mod tests {
                 })
             })
             .unwrap();
-        env.store.clear_finished().unwrap();
+        env.store.hide_finished().unwrap();
+        env.store.purge(&HashSet::new()).unwrap();
+        assert!(env.store.find(&b.id).is_none());
         assert_eq!(ids(&env.store), [c.id]);
     }
 

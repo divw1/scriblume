@@ -44,7 +44,8 @@ Checks (all must pass before pushing; CI also runs `shellcheck` on every `*.sh` 
    list items (`→`, `①–⑳`, `-`, `•`, numbered) and blank lines. Expected behaviour is in
    `tests/fixtures/postprocess.json`; edit it by hand to change the behaviour.
 4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
-   output file.
+   output file. A new version of a file takes over the text of the pages that look the same (`fingerprints` in
+   `source.rs`), so only the others are read. For that, "Clear finished" hides a file's latest job and "Remove" deletes it.
 
 `watch.rs` checks the watch folder every minute, queues new and changed files, and keeps `watched.json` (which file
 gave which output). A `.note` and a PDF of the same name share one output, and the `.note` is the one converted.

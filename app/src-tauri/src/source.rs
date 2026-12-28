@@ -92,6 +92,16 @@ impl Renderer {
             _ => self.pdf.render(path, index, long_edge_px)?,
         })
     }
+
+    /// A fingerprint of each page, or `None` where a page can't be read. Pages with the same one
+    /// look the same. Only for comparing files of the same type.
+    pub fn fingerprints(&self, path: impl AsRef<Path>) -> Result<Vec<Option<String>>, SourceError> {
+        let path = path.as_ref();
+        Ok(match FileType::of(path) {
+            Some(FileType::Note) => note::fingerprints(path)?,
+            _ => self.pdf.fingerprints(path)?,
+        })
+    }
 }
 
 /// Pixel size for a page of `width` × `height` in any unit, with its long edge at `long_edge` px.

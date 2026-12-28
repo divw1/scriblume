@@ -8,13 +8,18 @@
 //!
 //! Bitmaps are greyscale: PNG for the user's own page templates, run-length encoded otherwise.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use image::{DynamicImage, GrayImage, ImageFormat, imageops};
+use sha2::{Digest, Sha256};
 
+use crate::models::hex;
 use crate::source::{encode_png, target_size};
 
 const SIGNATURE: &[u8] = b"SN_FILE_VER_";
@@ -54,9 +59,11 @@ pub enum NoteError {
     Encode(#[from] image::ImageError),
 }
 
-/// What is wrong with a file's content.
+/// What is wrong with a file's content, or why it couldn't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum Damage {
+    #[error(transparent)]
+    Read(std::io::Error),
     #[error("a block lies outside the file")]
     OutsideFile,
     #[error("it lists no pages")]
@@ -83,18 +90,32 @@ pub fn render(path: &Path, index: usize, long_edge_px: u32) -> Result<Vec<u8>, N
         .pages
         .get(index)
         .ok_or(NoteError::PageOutOfRange { index, count })?;
-    let page = note
-        .page(address)
-        .map_err(|source| NoteError::Page { index, source })?;
+    let page = note.page(address).map_err(|source| match source {
+        Damage::Read(source) => NoteError::Read {
+            path: path.to_owned(),
+            source,
+        },
+        source => NoteError::Page { index, source },
+    })?;
     let (width, height) = target_size(page.width() as f32, page.height() as f32, long_edge_px);
     let scaled = imageops::resize(&page, width, height, imageops::FilterType::CatmullRom);
     Ok(encode_png(&DynamicImage::from(scaled).into_rgb8())?)
 }
 
+/// A fingerprint of each page, or `None` where the page can't be read. Pages with the same one look
+/// the same.
+pub fn fingerprints(path: &Path) -> Result<Vec<Option<String>>, NoteError> {
+    let note = Note::open(path)?;
+    let pages = note.pages.iter();
+    Ok(pages.map(|&at| note.fingerprint(at).ok()).collect())
+}
+
 type Tags = HashMap<String, String>;
 
+/// An open file. Blocks are read when needed, because a year of notes can be around 1 GB.
 struct Note {
-    bytes: Vec<u8>,
+    file: RefCell<File>,
+    length: usize,
     version: u32,
     /// The address of each page.
     pages: Vec<usize>,
@@ -102,27 +123,37 @@ struct Note {
 
 impl Note {
     fn open(path: &Path) -> Result<Self, NoteError> {
-        let bytes = std::fs::read(path).map_err(|source| NoteError::Read {
+        let read_error = |source| NoteError::Read {
             path: path.to_owned(),
             source,
-        })?;
-        let version = version(&bytes)
-            .filter(|version| VERSIONS.contains(version))
-            .ok_or_else(|| NoteError::Unsupported(path.to_owned()))?;
+        };
+        let file = File::open(path).map_err(read_error)?;
+        let length = file.metadata().map_err(read_error)?.len();
         let mut note = Self {
-            bytes,
-            version,
+            file: RefCell::new(file),
+            length: usize::try_from(length).unwrap_or(usize::MAX),
+            version: 0,
             pages: Vec::new(),
         };
-        note.pages = note.find_pages().map_err(|source| NoteError::Damaged {
-            path: path.to_owned(),
-            source,
+        let start = match note.read(0, SIGNATURE_AT + SIGNATURE.len() + 8) {
+            Err(Damage::Read(source)) => return Err(read_error(source)),
+            start => start.unwrap_or_default(), // too short
+        };
+        note.version = version(&start)
+            .filter(|version| VERSIONS.contains(version))
+            .ok_or_else(|| NoteError::Unsupported(path.to_owned()))?;
+        note.pages = note.find_pages().map_err(|source| match source {
+            Damage::Read(source) => read_error(source),
+            source => NoteError::Damaged {
+                path: path.to_owned(),
+                source,
+            },
         })?;
         Ok(note)
     }
 
     fn find_pages(&self) -> Result<Vec<usize>, Damage> {
-        let end = self.bytes.len().saturating_sub(4);
+        let end = self.length.saturating_sub(4);
         let footer = self.tags(self.number(end)?)?;
         let mut pages: Vec<(u32, usize)> = footer
             .iter()
@@ -138,37 +169,47 @@ impl Note {
         Ok(pages.into_iter().map(|(_, address)| address).collect())
     }
 
+    fn read(&self, at: usize, length: usize) -> Result<Vec<u8>, Damage> {
+        // Checked first, so a damaged length can't ask for more memory than the file's size.
+        if at.checked_add(length).is_none_or(|end| end > self.length) {
+            return Err(Damage::OutsideFile);
+        }
+        let mut bytes = vec![0; length];
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(at as u64))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|e| match e.kind() {
+                ErrorKind::UnexpectedEof => Damage::OutsideFile, // cut short since it was opened
+                _ => Damage::Read(e),
+            })?;
+        Ok(bytes)
+    }
+
     fn number(&self, at: usize) -> Result<usize, Damage> {
-        let bytes = at.checked_add(4).and_then(|end| self.bytes.get(at..end));
-        let bytes = bytes.ok_or(Damage::OutsideFile)?;
+        let bytes = self.read(at, 4)?;
         Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")) as usize)
     }
 
-    fn block(&self, at: usize) -> Result<&[u8], Damage> {
-        let length = self.number(at)?;
-        let start = at + 4;
-        start
-            .checked_add(length)
-            .and_then(|end| self.bytes.get(start..end))
-            .ok_or(Damage::OutsideFile)
+    fn block(&self, at: usize) -> Result<Vec<u8>, Damage> {
+        self.read(at.saturating_add(4), self.number(at)?)
     }
 
     fn tags(&self, at: usize) -> Result<Tags, Damage> {
-        Ok(parse_tags(&String::from_utf8_lossy(self.block(at)?)))
+        Ok(parse_tags(&String::from_utf8_lossy(&self.block(at)?)))
     }
 
-    /// Draws the page's visible layers over each other on white, at the size they are stored in.
-    fn page(&self, at: usize) -> Result<GrayImage, Damage> {
+    /// The page's visible layers from the bottom up, and whether it is in landscape: all that its
+    /// image is made from, with the version.
+    fn layers(&self, at: usize) -> Result<(Vec<Layer>, bool), Damage> {
         let page = self.tags(at)?;
         let landscape = page
             .get("ORIENTATION")
             .is_some_and(|angle| angle == "1090" || angle == "1270");
         let hidden = hidden_layers(&page);
-        let mut image: Option<GrayImage> = None;
-        let mut only_template = false;
+        let mut layers = Vec::new();
         for name in layers_from_bottom(&page) {
-            let blank =
-                name == "BGLAYER" && page.get("PAGESTYLE").is_some_and(|s| s == "style_white");
+            let background = name == "BGLAYER";
+            let blank = background && page.get("PAGESTYLE").is_some_and(|s| s == "style_white");
             if blank || hidden.iter().any(|h| h == name) {
                 continue;
             }
@@ -178,7 +219,38 @@ impl Note {
             let Some(bitmap) = self::address(&self.tags(address)?, "LAYERBITMAP") else {
                 continue;
             };
-            let layer = self.bitmap(self.block(bitmap)?, landscape)?;
+            layers.push(Layer {
+                background,
+                bitmap: self.block(bitmap)?,
+            });
+        }
+        Ok((layers, landscape))
+    }
+
+    /// Covers what the page is drawn from, without drawing it. Change the first line when a change
+    /// to the reader makes pages look different, so that they are read again.
+    fn fingerprint(&self, at: usize) -> Result<String, Damage> {
+        let (layers, landscape) = self.layers(at)?;
+        let mut hash = Sha256::new_with_prefix("note 1");
+        hash.update([
+            u8::from(self.version < GREY_VALUES_SINCE),
+            u8::from(landscape),
+        ]);
+        for layer in layers {
+            hash.update([u8::from(layer.background)]);
+            hash.update((layer.bitmap.len() as u64).to_le_bytes());
+            hash.update(layer.bitmap);
+        }
+        Ok(hex(&hash.finalize()))
+    }
+
+    /// Draws the page's visible layers over each other on white, at the size they are stored in.
+    fn page(&self, at: usize) -> Result<GrayImage, Damage> {
+        let (layers, landscape) = self.layers(at)?;
+        let mut image: Option<GrayImage> = None;
+        let mut only_template = false;
+        for Layer { background, bitmap } in layers {
+            let layer = self.bitmap(&bitmap, landscape)?;
             if let Some(template) = &mut image
                 && only_template
                 && template.dimensions() != layer.dimensions()
@@ -187,7 +259,7 @@ impl Note {
                 *template =
                     imageops::resize(template, width, height, imageops::FilterType::Triangle);
             }
-            only_template = image.is_none() && name == "BGLAYER";
+            only_template = image.is_none() && background;
             match &mut image {
                 None => image = Some(layer),
                 Some(image) if image.dimensions() == layer.dimensions() => {
@@ -234,6 +306,12 @@ impl Note {
             grey => grey,
         }
     }
+}
+
+struct Layer {
+    background: bool,
+    /// As stored in the file.
+    bitmap: Vec<u8>,
 }
 
 fn version(bytes: &[u8]) -> Option<u32> {
@@ -444,6 +522,22 @@ pub(crate) mod tests {
         note.finish(&[first, second])
     }
 
+    /// A note with a page for each byte of `pages`. Pages with the same one look the same.
+    pub(crate) fn with_pages(pages: &str) -> Vec<u8> {
+        let mut note = Builder::new(20260016);
+        let draw = |ink: u8| {
+            pack(&[
+                (INK, usize::from(ink) * 1000),
+                (NONE, LARGE - usize::from(ink) * 1000),
+            ])
+        };
+        let pages: Vec<usize> = pages
+            .bytes()
+            .map(|page| note.page("", &[("MAINLAYER", &draw(page))]))
+            .collect();
+        note.finish(&pages)
+    }
+
     /// A note with one page, of an unknown size.
     pub(crate) fn undrawable() -> Vec<u8> {
         let mut note = Builder::new(20260016);
@@ -569,6 +663,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fingerprints_follow_what_a_page_looks_like() {
+        let of = |version, tags: &str, layers: &[(&str, &[u8])]| {
+            let mut note = Builder::new(version);
+            note.block(tags.as_bytes()); // moves the page within the file
+            let page = note.page(tags, layers);
+            let file = save(&note.finish(&[page]));
+            fingerprints(file.path()).unwrap().remove(0).unwrap()
+        };
+        let (ink, grey) = (upper_half(INK, LARGE), upper_half(0x80, LARGE));
+        let (a, b) = (("LAYER1", &ink[..]), ("MAINLAYER", &grey[..]));
+        let page = of(20260016, "", &[a, b]);
+        assert_eq!(page, of(20260016, "<PAGEID:other>", &[a, b]));
+        assert_eq!(page, of(20230015, "", &[a, b]), "drawn the same");
+        let hidden = r##"<LAYERINFO:[{"layerId"#1,"isVisible"#false}]>"##;
+        let others = [
+            of(20220013, "", &[a, b]),
+            of(20260016, "<ORIENTATION:1090>", &[a, b]),
+            of(20260016, "", &[b, a]),
+            of(20260016, hidden, &[a, b]),
+            of(20260016, "", &[a]),
+            of(20260016, "", &[]),
+            of(20260016, "", &[a, ("BGLAYER", &grey)]),
+        ];
+        for (i, other) in others.iter().enumerate() {
+            assert_ne!(page, *other, "{i}");
+            assert!(!others[..i].contains(other), "{i}");
+        }
+    }
+
+    #[test]
     fn grey_codes_depend_on_the_version() {
         for (version, code, grey) in [
             (20220013, 0x63, 0x9d),
@@ -646,5 +770,7 @@ pub(crate) mod tests {
             assert!(matches!(error, NoteError::Page { .. }), "{index}: {error}");
         }
         render(file.path(), 5, 1024).unwrap();
+        let found = fingerprints(file.path()).unwrap();
+        assert!(found[3].is_none() && found[4].is_none() && found[5].is_some());
     }
 }
