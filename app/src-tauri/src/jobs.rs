@@ -13,7 +13,7 @@
 //! bottleneck.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,12 +59,22 @@ pub struct Output {
     pub sha256: String,
 }
 
+/// Where a file's output goes if the user chose an output folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDir {
+    /// The folder the user chose.
+    pub root: PathBuf,
+    /// That folder, or the subfolder that matches the file's place in the watch folder. Created
+    /// when needed.
+    pub dir: PathBuf,
+}
+
 /// What a new job needs, snapshotted so later settings changes don't affect it.
 #[derive(Clone, Debug)]
 pub struct NewJob {
     pub source: PathBuf,
     /// `None` writes the output next to the source file.
-    pub output_dir: Option<PathBuf>,
+    pub output_dir: Option<OutputDir>,
     pub format: Format,
     pub frontmatter: bool,
     /// The model name, for the frontmatter.
@@ -93,6 +103,10 @@ pub struct Job {
     pub id: String,
     pub source: PathBuf,
     pub output_dir: PathBuf,
+    /// The output folder the user chose, in which `output_dir` is created if it's missing. `None`
+    /// for output next to the source file, and in jobs saved by older versions.
+    #[serde(default)]
+    pub output_root: Option<PathBuf>,
     pub format: Format,
     pub frontmatter: bool,
     pub model: String,
@@ -222,14 +236,15 @@ impl JobStore {
         new: NewJob,
         fingerprints: impl FnOnce(&Path) -> Result<Vec<Option<String>>, SourceError>,
     ) -> Result<Job, JobError> {
-        let output_dir = match new.output_dir {
-            Some(dir) => dir,
-            None => new.source.parent().unwrap_or(Path::new("")).to_owned(),
+        let (output_dir, output_root) = match new.output_dir {
+            Some(OutputDir { root, dir }) => (dir, Some(root)),
+            None => (parent(&new.source).to_owned(), None),
         };
         let mut job = Job {
             id: self.new_job_dir()?,
             source: new.source,
             output_dir,
+            output_root,
             format: new.format,
             frontmatter: new.frontmatter,
             model: new.model,
@@ -392,12 +407,14 @@ impl JobStore {
         Ok(None)
     }
 
-    /// Points an unfinished job at its file's new place, and at `output` there if it was to replace
-    /// that. Returns whether there was such a job.
+    /// Points an unfinished job at its file's new place, with its output going to `output_dir` if
+    /// the output folder is still the same, and at `output` there if it was to replace that. Returns
+    /// whether there was such a job.
     pub fn relocate(
         &self,
         id: &str,
         source: &Path,
+        output_dir: Option<&OutputDir>,
         output: Option<Output>,
     ) -> Result<bool, JobError> {
         let _guard = self.lock();
@@ -408,13 +425,69 @@ impl JobStore {
         if job.is_finished() {
             return Ok(false);
         }
-        if job.source.parent() == Some(&job.output_dir) {
-            job.output_dir = source.parent().unwrap_or(Path::new("")).to_owned();
+        if job.output_root.is_some() {
+            if let Some(new) = output_dir.filter(|new| Some(&new.root) == job.output_root.as_ref())
+            {
+                job.output_dir = new.dir.clone();
+            }
+        } else if job.source.parent() == Some(&job.output_dir) {
+            job.output_dir = parent(source).to_owned();
         }
         job.source = source.to_owned();
         job.replaces = output.filter(|_| job.replaces.is_some());
         self.write(&job)?;
         Ok(true)
+    }
+
+    /// Moves the output of the file at `source` to the folder it belongs in, and points the jobs
+    /// that wrote or replace it there. An output that was changed outside the app, or that isn't in
+    /// the output folder, stays where it is. Returns the output's new place if it was moved.
+    pub fn move_output(
+        &self,
+        output: &Output,
+        source: &Path,
+        to: &OutputDir,
+    ) -> Result<Option<Output>, JobError> {
+        let _guard = self.lock();
+        let (old, dir) = (&output.path, &to.dir);
+        if parent(old) == dir || !old.starts_with(&to.root) || !unchanged(output) {
+            return Ok(None);
+        }
+        create_output_dir(&to.root, dir)?;
+        let real = |path: &Path| fs::canonicalize(path).ok();
+        let path = if real(parent(old)).is_some_and(|old| Some(old) == real(dir)) {
+            // The same folder by another name, as after a change of case.
+            dir.join(old.file_name().unwrap_or_default())
+        } else {
+            let ext = old.extension().unwrap_or_default().to_string_lossy();
+            // Creating the file claims the name, so nothing else can be overwritten.
+            let (path, _) = create_free(dir, &unnumbered_stem(old, source), &ext)?;
+            if let Err(e) = fs::rename(old, &path) {
+                let _ = fs::remove_file(&path);
+                return Err(io_error(old)(e));
+            }
+            path
+        };
+        // From here on the file has moved, whatever fails. A job that isn't updated only gets a new
+        // output.
+        for mut job in self.read_all().unwrap_or_default() {
+            let mut found = false;
+            for known in [&mut job.output, &mut job.replaces].into_iter().flatten() {
+                if known.path == *old {
+                    known.path = path.clone();
+                    found = true;
+                }
+            }
+            if found {
+                job.output_dir = dir.clone();
+                job.output_root = Some(to.root.clone());
+                let _ = self.write(&job);
+            }
+        }
+        Ok(Some(Output {
+            path,
+            sha256: output.sha256.clone(),
+        }))
     }
 
     /// Deletes the replaced jobs, except those in `keep`. Only for when none can be open in the
@@ -504,6 +577,10 @@ impl JobStore {
             && !unchanged(output)
         {
             return Err(JobError::Conflict(output.path.clone()));
+        }
+        // The output's subfolder may be gone. Before anything is saved, as this can fail.
+        if let (Some(output), Some(root), false) = (&job.output, &job.output_root, job.replaced) {
+            create_output_dir(root, parent(&output.path))?;
         }
         write_atomic(&self.page_file(id, index, "md"), text.as_bytes())?;
         job.pages[index] = PageState::Done;
@@ -601,20 +678,11 @@ impl JobStore {
     /// Writes the output to `<file name>.md` (or `.txt`), with `-1`, `-2`, … added if a file of
     /// that name exists already, and saves the job.
     fn write_new_file(&self, job: &mut Job, content: &str) -> Result<(), JobError> {
-        let (stem, ext) = (file_stem(&job.source), extension(job));
-        let (path, mut file) = (0..)
-            .map(|n| match n {
-                0 => job.output_dir.join(format!("{stem}.{ext}")),
-                n => job.output_dir.join(format!("{stem}-{n}.{ext}")),
-            })
-            .find_map(
-                |path| match OpenOptions::new().write(true).create_new(true).open(&path) {
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(io_error(&path)(e))),
-                    Ok(file) => Some(Ok((path, file))),
-                },
-            )
-            .expect("the name search only ends by finding a name")?;
+        if let Some(root) = &job.output_root {
+            create_output_dir(root, &job.output_dir)?;
+        }
+        let stem = file_stem(&job.source);
+        let (path, mut file) = create_free(&job.output_dir, &stem, extension(job))?;
         let written = file.write_all(content.as_bytes());
         drop(file);
         let saved = written.map_err(io_error(&path)).and_then(|()| {
@@ -767,6 +835,46 @@ fn extension(job: &Job) -> &'static str {
     match job.format {
         Format::Markdown => "md",
         Format::Text => "txt",
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new(""))
+}
+
+/// Creates `dir` in the output folder `root`. A missing `root` is an error, as its disk may not be
+/// connected.
+fn create_output_dir(root: &Path, dir: &Path) -> Result<(), JobError> {
+    fs::metadata(root).map_err(io_error(root))?;
+    fs::create_dir_all(dir).map_err(io_error(dir))
+}
+
+/// Creates `<stem>.<ext>` in `dir`, with `-1`, `-2`, … added if a file of that name exists already.
+fn create_free(dir: &Path, stem: &str, ext: &str) -> Result<(PathBuf, File), JobError> {
+    (0..)
+        .map(|n| match n {
+            0 => dir.join(format!("{stem}.{ext}")),
+            n => dir.join(format!("{stem}-{n}.{ext}")),
+        })
+        .find_map(
+            |path| match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(io_error(&path)(e))),
+                Ok(file) => Some(Ok((path, file))),
+            },
+        )
+        .expect("the name search only ends by finding a name")
+}
+
+/// The output's name without the number it got because another file had that name.
+fn unnumbered_stem(output: &Path, source: &Path) -> String {
+    let (stem, plain) = (file_stem(output), file_stem(source));
+    let number = stem
+        .strip_prefix(&plain)
+        .and_then(|rest| rest.strip_prefix('-'));
+    match number {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => plain,
+        _ => stem,
     }
 }
 
@@ -1462,7 +1570,10 @@ mod tests {
         let (worker, mut updates) = env.worker(FakeOcr::ok());
         worker
             .add(NewJob {
-                output_dir: Some(out.clone()),
+                output_dir: Some(OutputDir {
+                    root: out.clone(),
+                    dir: out.clone(),
+                }),
                 format: Format::Text,
                 ..env.new_job()
             })

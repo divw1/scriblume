@@ -21,8 +21,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::app::{App, AppError, Result, lock};
-use crate::jobs::{Job, JobError, Output, Previous, unchanged, write_atomic};
+use crate::app::{App, AppError, Result, lock, output_dir};
+use crate::jobs::{Job, JobError, JobStore, Output, Previous, unchanged, write_atomic};
 use crate::models::hex;
 use crate::source::FileType;
 
@@ -255,18 +255,9 @@ impl Record {
 
     fn open(&self) -> Result<OpenRecord<'_>, WatchError> {
         let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let path = &self.path;
-        let files = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| WatchError::Parse {
-                path: path.clone(),
-                source,
-            })?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Files::new(),
-            Err(e) => return Err(io_error(path)(e)),
-        };
         Ok(OpenRecord {
-            files,
-            path,
+            files: read_files(&self.path)?,
+            path: &self.path,
             _guard: guard,
         })
     }
@@ -309,14 +300,16 @@ impl Record {
     }
 
     /// Notes the output of a finished job, if it was made for a watched file.
-    pub fn finished(&self, job: &Job) -> Result<(), WatchError> {
+    pub fn finished(&self, store: &JobStore, job: &Job) -> Result<(), WatchError> {
         let mut record = self.open()?;
+        // Read again: a scan may just have moved the output. The job may also be removed already.
+        let job = store.find(&job.id).unwrap_or_else(|| job.clone());
         let entry = record
             .files
             .iter_mut()
             .find(|(_, entry)| entry.job.as_ref() == Some(&job.id));
         if let Some((path, entry)) = entry {
-            entry.finish(job);
+            entry.finish(&job);
             let (path, read) = (path.clone(), entry.read);
             if read
                 && let Some(twin) = twin_of(&record.files, &path)
@@ -332,15 +325,42 @@ impl Record {
 
 impl OpenRecord<'_> {
     fn save(&self) -> Result<(), WatchError> {
-        let json = serde_json::to_vec_pretty(&self.files).expect("listed paths are Unicode");
-        Ok(write_atomic(self.path, &json)?)
+        write_files(self.path, &self.files)
     }
+
+    /// Saves an output's new place at once, without the other changes: those are lost if the scan
+    /// fails later on, but the output has moved.
+    fn save_move(&self, old: &Path, new: &Path) -> Result<(), WatchError> {
+        let mut files = read_files(self.path)?;
+        for output in files.values_mut().filter_map(|e| e.output.as_mut()) {
+            if output.path == old {
+                output.path = new.to_owned();
+            }
+        }
+        write_files(self.path, &files)
+    }
+}
+
+fn read_files(path: &Path) -> Result<Files, WatchError> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| WatchError::Parse {
+            path: path.to_owned(),
+            source,
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Files::new()),
+        Err(e) => Err(io_error(path)(e)),
+    }
+}
+
+fn write_files(path: &Path, files: &Files) -> Result<(), WatchError> {
+    let json = serde_json::to_vec_pretty(files).expect("listed paths are Unicode");
+    Ok(write_atomic(path, &json)?)
 }
 
 /// What a check of the watch folder did.
 #[derive(Debug, Default)]
 pub struct Scan {
-    /// Jobs were added or removed.
+    /// Jobs were added, removed or changed.
     pub changed: bool,
     /// The files, or the folder, that couldn't be handled, and why.
     pub errors: Vec<(PathBuf, AppError)>,
@@ -472,6 +492,7 @@ impl App {
         }
         if !self.is_covered(&record.files, &source) && self.page_count(&source).is_ok() {
             self.take_over_from_twin(&mut record.files, &source, &mut entry)?;
+            self.move_output(&record, &mut entry, &source);
         }
         let job = self.create_job(source.clone(), entry.created.clone(), entry.left())?;
         entry.start(&job);
@@ -486,19 +507,51 @@ impl App {
         let previous = known.job.clone().or(known.previous.take());
         if let Some(id) = &previous {
             self.store.discard(id)?;
-            // The record misses what was corrected since the job finished, and the whole output if
-            // the app quit right after writing it.
-            if let Some(job) = self.store.find(id)
-                && job.has_newer_output(known.output.as_ref())
-            {
-                known.finish(&job);
-            }
+            self.catch_up(&mut known, id);
         }
         entry.previous = entry.previous.take().or(previous);
         entry.output = known.output;
         entry.edited = known.edited;
         entry.created = known.created;
         Ok(())
+    }
+
+    /// Adds what the record misses of the job `id`: what was corrected since it finished, and the
+    /// whole output, or its new place, if the app quit right after writing or moving it.
+    fn catch_up(&self, known: &mut Entry, id: &str) {
+        let Some(job) = self.store.find(id) else {
+            return;
+        };
+        if job.has_newer_output(known.output.as_ref()) {
+            known.finish(&job);
+        } else if let (Some(old), Some(new)) = (&mut known.output, job.output)
+            && !old.path.exists()
+            && old.sha256 == new.sha256
+        {
+            *old = new;
+        }
+    }
+
+    /// Moves the unedited output of `entry`, for the file now at `source`, to the subfolder of the
+    /// output folder that matches. One that can't be moved stays, and the next version is saved in
+    /// the new place. Returns whether anything was moved.
+    fn move_output(&self, record: &OpenRecord, entry: &mut Entry, source: &Path) -> bool {
+        let Some(to) = output_dir(&self.settings(), source, entry.output.as_ref()) else {
+            return false;
+        };
+        let move_to = |output: &Output| self.store.move_output(output, source, &to).ok().flatten();
+        let moved = entry.output.as_ref().and_then(move_to);
+        let any = moved.is_some();
+        if let (Some(output), Some(moved)) = (&mut entry.output, moved) {
+            let _ = record.save_move(&output.path, &moved.path);
+            *output = moved;
+        }
+        // If pages failed, the job wrote another output beside that one.
+        let beside = entry
+            .job
+            .as_ref()
+            .and_then(|id| self.store.find(id)?.output);
+        any | beside.as_ref().and_then(move_to).is_some()
     }
 
     /// Has `entry`, for the readable file at `path`, continue from what its twin left, if it has no
@@ -633,8 +686,8 @@ impl App {
         Ok(found)
     }
 
-    /// Queues one new or changed file, unless its content was seen before. Returns whether it
-    /// was queued.
+    /// Queues one new or changed file, unless its content was seen before. Returns whether the
+    /// jobs changed.
     fn take_file(&self, dir: &Path, path: &Path, stamp: Stamp) -> Result<bool> {
         let sha256 = hash(path)?;
         let mut record = self.watched.open()?;
@@ -663,8 +716,16 @@ impl App {
             }
             if known.sha256 == entry.sha256 && !needed_after_all {
                 let job = known.job.clone().filter(|_| moved);
+                if let Some(id) = &job {
+                    self.catch_up(&mut known, id);
+                }
+                let moved_output = moved && self.move_output(&record, &mut known, path);
                 let moved_job = match &job {
-                    Some(id) => self.store.relocate(id, path, known.output.clone())?,
+                    Some(id) => {
+                        let to = output_dir(&self.settings(), path, None);
+                        let output = known.output.clone();
+                        self.store.relocate(id, path, to.as_ref(), output)?
+                    }
                     None => false,
                 };
                 known.stamp = stamp;
@@ -673,7 +734,7 @@ impl App {
                 if moved_job && let Some(id) = &job {
                     self.enqueue(id)?; // in case it had paused
                 }
-                return Ok(moved_job);
+                return Ok(moved_job || moved_output);
             }
             if covered {
                 known.stamp = entry.stamp;
@@ -691,6 +752,7 @@ impl App {
         }
         if self.page_count(path).is_ok() {
             self.take_over_from_twin(&mut record.files, path, &mut entry)?;
+            self.move_output(&record, &mut entry, path);
         }
 
         let job = match self.create_job(path.to_owned(), entry.created.clone(), entry.left()) {
@@ -1320,6 +1382,346 @@ mod tests {
         assert!(scan(&env.app));
         let output = env.finished().await.output.unwrap();
         assert_eq!(output.path, out.join("Plan.md"));
+    }
+
+    /// Like `watching`, with an output folder.
+    async fn watching_with_output() -> (Env, PathBuf, PathBuf) {
+        let (env, inbox) = watching().await;
+        let out = env.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        set_output(&env, &out).await;
+        for folder in ["Work", "Personal"] {
+            fs::create_dir(inbox.join(folder)).unwrap();
+        }
+        (env, inbox, out)
+    }
+
+    async fn set_output(env: &Env, dir: &Path) {
+        let settings = Settings {
+            output_dir: Some(dir.to_owned()),
+            ..env.app.settings()
+        };
+        env.app.set_settings(settings).await.unwrap();
+    }
+
+    /// The files in `dir` and its subfolders, as relative paths with `/`.
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut folders = vec![dir.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_str().unwrap();
+                    found.push(name.replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Makes the finished `job`, the record and the disk look as if the output was written to
+    /// `path`, by a version of the app that didn't use subfolders.
+    fn make_flat(env: &Env, job: &Job, path: &Path) {
+        let old = job.output.clone().unwrap().path;
+        fs::rename(&old, path).unwrap();
+        for file in [
+            env.dir.path().join("data/watched.json"),
+            env.dir
+                .path()
+                .join("data/jobs")
+                .join(&job.id)
+                .join("job.json"),
+        ] {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let flatten = |entry: &mut serde_json::Value| {
+                if entry["output"]["path"] == old.to_str().unwrap() {
+                    entry["output"]["path"] = path.to_str().unwrap().into();
+                }
+            };
+            if json.get("id").is_some() {
+                flatten(&mut json);
+                json["output_dir"] = path.parent().unwrap().to_str().unwrap().into();
+                json.as_object_mut().unwrap().remove("output_root");
+            } else {
+                json.as_object_mut().unwrap().values_mut().for_each(flatten);
+            }
+            fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn outputs_get_the_folders_of_their_notes() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        save_note(&inbox.join("Work/Plan.pdf"), "1");
+        save_note(&inbox.join("Personal/Plan.pdf"), "2");
+        save_note(&inbox.join("Plan.pdf"), "3");
+        scan(&env.app);
+        for _ in 0..3 {
+            env.finished().await;
+        }
+        assert_eq!(
+            files_in(&out),
+            ["Personal/Plan.md", "Plan.md", "Work/Plan.md"]
+        );
+
+        save_note(&inbox.join("Work/Plan.pdf"), "version 2");
+        scan(&env.app);
+        let output = env.finished().await.output.unwrap();
+        assert_eq!(output.path, out.join("Work/Plan.md"));
+
+        // By hand, from elsewhere and from the watch folder.
+        let other = env.dir.path().join("Other.pdf");
+        save_note(&other, "4");
+        env.app.add_file(other).unwrap();
+        env.finished().await;
+        save_note(&inbox.join("Work/New.pdf"), "5");
+        env.app.add_file(inbox.join("Work/New.pdf")).unwrap();
+        env.finished().await;
+        assert_eq!(
+            files_in(&out),
+            [
+                "Other.md",
+                "Personal/Plan.md",
+                "Plan.md",
+                "Work/New.md",
+                "Work/Plan.md"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_moves_along_with_its_note() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        let (old, new) = (inbox.join("Work/Plan.pdf"), inbox.join("Personal/Plan.pdf"));
+        save_pages(&old, "ab");
+        scan(&env.app);
+        let job = env.finished().await;
+        // The record doesn't know about corrections in the app.
+        env.app.save_page_edit(&job.id, 0, "Fixed.", false).unwrap();
+        fs::create_dir(out.join("Personal")).unwrap();
+        fs::write(out.join("Personal/Plan.md"), "mine").unwrap();
+
+        fs::rename(&old, &new).unwrap();
+        assert!(scan(&env.app));
+        assert_eq!(files_in(&out), ["Personal/Plan-1.md", "Personal/Plan.md"]);
+        assert_eq!(fs::read(out.join("Personal/Plan.md")).unwrap(), b"mine");
+        let moved = out.join("Personal/Plan-1.md");
+        assert_eq!(env.app.output_file(&job.id).unwrap(), moved);
+        env.app
+            .save_page_edit(&job.id, 0, "Better.", false)
+            .unwrap();
+        assert!(!scan(&env.app));
+
+        save_pages(&new, "abc");
+        scan(&env.app);
+        let next = env.finished().await;
+        assert_eq!((next.reused, next.output.unwrap().path), (2, moved.clone()));
+        assert!(fs::read_to_string(moved).unwrap().contains("Better."));
+        assert_eq!(files_in(&out), ["Personal/Plan-1.md", "Personal/Plan.md"]);
+        assert_eq!(env.app.list_jobs().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_output_edited_elsewhere_stays_when_its_note_moves() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        let new = inbox.join("Personal/Plan.pdf");
+        save_note(&inbox.join("Work/Plan.pdf"), "1");
+        scan(&env.app);
+        env.finished().await;
+        fs::write(out.join("Work/Plan.md"), "mine").unwrap();
+        fs::rename(inbox.join("Work/Plan.pdf"), &new).unwrap();
+        assert!(!scan(&env.app));
+        assert_eq!(files_in(&out), ["Work/Plan.md"]);
+
+        save_note(&new, "version 2");
+        scan(&env.app);
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Personal/Plan.md", "Work/Plan.md"]);
+        assert_eq!(fs::read(out.join("Work/Plan.md")).unwrap(), b"mine");
+    }
+
+    #[tokio::test]
+    async fn a_note_moved_while_queued_is_saved_in_its_new_folder() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        let (old, new) = (inbox.join("Work/Plan.pdf"), inbox.join("Personal/Plan.pdf"));
+        save_note(&old, "1");
+        scan(&env.app);
+        env.finished().await;
+        env.app.stop_backend();
+        save_note(&old, "version 2");
+        scan(&env.app);
+        fs::rename(&old, &new).unwrap();
+        assert!(scan(&env.app));
+        assert_eq!(files_in(&out), ["Personal/Plan.md"], "the first version's");
+        env.app.start_backend().await.unwrap();
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Personal/Plan.md"]);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_flat_output_moves_when_its_note_is_updated() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        let note = inbox.join("Work/Plan.pdf");
+        save_note(&note, "1");
+        scan(&env.app);
+        let first = env.finished().await;
+        make_flat(&env, &first, &out.join("Plan-1.md"));
+        fs::write(out.join("Plan.md"), "another note").unwrap();
+        assert!(!scan(&env.app));
+        assert_eq!(files_in(&out), ["Plan-1.md", "Plan.md"]);
+
+        save_note(&note, "version 2");
+        scan(&env.app);
+        let second = env.finished().await;
+        assert_eq!(files_in(&out), ["Plan.md", "Work/Plan.md"]);
+        assert_eq!(env.app.list_jobs().unwrap(), std::slice::from_ref(&second));
+
+        // An edited one stays.
+        let flat = out.join("Plan-1.md");
+        make_flat(&env, &second, &flat);
+        fs::write(&flat, "mine").unwrap();
+        save_note(&note, "version 3");
+        scan(&env.app);
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Plan-1.md", "Plan.md", "Work/Plan.md"]);
+        assert_eq!(fs::read(&flat).unwrap(), b"mine");
+    }
+
+    #[tokio::test]
+    async fn twins_share_an_output_in_their_folder() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        save_pages(&inbox.join("Work/Plan.pdf"), "ab");
+        scan(&env.app);
+        let pdf = env.finished().await;
+        make_flat(&env, &pdf, &out.join("Plan.md"));
+        save_pages(&inbox.join("Work/Plan.note"), "ab");
+        scan(&env.app);
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Work/Plan.md"]);
+
+        for name in ["Plan.pdf", "Plan.note"] {
+            let new = inbox.join("Personal").join(name);
+            fs::rename(inbox.join("Work").join(name), new).unwrap();
+        }
+        assert!(scan(&env.app));
+        assert_eq!(files_in(&out), ["Personal/Plan.md"]);
+        save_pages(&inbox.join("Personal/Plan.note"), "abc");
+        scan(&env.app);
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Personal/Plan.md"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_changes_case_keeps_its_outputs() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        save_note(&inbox.join("Work/Plan.pdf"), "1");
+        scan(&env.app);
+        env.finished().await;
+        fs::rename(inbox.join("Work"), inbox.join("work")).unwrap();
+        scan(&env.app);
+        save_note(&inbox.join("work/Plan.pdf"), "version 2");
+        scan(&env.app);
+        env.finished().await;
+        let files = files_in(&out);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].to_lowercase(), "work/plan.md");
+    }
+
+    #[tokio::test]
+    async fn a_missing_output_folder_is_not_created() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        fs::remove_dir(&out).unwrap();
+        save_note(&inbox.join("Work/Plan.pdf"), "1");
+        scan(&env.app);
+        env.paused().await;
+        assert!(!out.exists());
+    }
+
+    #[tokio::test]
+    async fn an_output_keeps_its_folder_once_nothing_is_watched() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        let note = inbox.join("Work/Plan.pdf");
+        save_note(&note, "1");
+        scan(&env.app);
+        env.finished().await;
+        env.app.set_watch_folder(None, false).unwrap();
+        save_note(&note, "version 2");
+        env.app.add_file(note).unwrap();
+        let output = env.finished().await.output.unwrap();
+        assert_eq!(output.path, out.join("Work/Plan.md"));
+        assert_eq!(files_in(&out), ["Work/Plan.md"]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_can_be_saved_after_its_output_folder_was_deleted() {
+        let (mut env, inbox, out) = watching_with_output().await;
+        save_note(&inbox.join("Work/Plan.pdf"), "1");
+        scan(&env.app);
+        let id = env.finished().await.id;
+        fs::remove_dir_all(out.join("Work")).unwrap();
+        assert!(env.app.save_page_edit(&id, 0, "Fixed.", false).is_err());
+        env.app.save_page_edit(&id, 0, "Fixed.", true).unwrap();
+        let output = fs::read_to_string(out.join("Work/Plan.md")).unwrap();
+        assert!(output.contains("Fixed."));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_moved_output_is_not_lost_if_the_next_job_cannot_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut env, inbox, out) = watching_with_output().await;
+        let note = inbox.join("Work/Plan.pdf");
+        save_note(&note, "1");
+        scan(&env.app);
+        let first = env.finished().await;
+        make_flat(&env, &first, &out.join("Plan.md"));
+        env.app.remove_job(&first.id).unwrap();
+
+        let jobs = env.dir.path().join("data/jobs");
+        fs::set_permissions(&jobs, fs::Permissions::from_mode(0o555)).unwrap();
+        save_note(&note, "version 2");
+        let errors = env.app.scan_watch_folder(Duration::ZERO).errors;
+        fs::set_permissions(&jobs, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(files_in(&out), ["Work/Plan.md"]);
+
+        assert!(scan(&env.app));
+        env.finished().await;
+        assert_eq!(files_in(&out), ["Work/Plan.md"]);
+    }
+
+    #[tokio::test]
+    async fn the_output_of_a_job_removed_right_away_is_recorded() {
+        let (mut env, inbox, _) = watching_with_output().await;
+        let note = inbox.join("Work/Plan.pdf");
+        save_note(&note, "1");
+        scan(&env.app);
+        let job = env.finished().await;
+        let mut record = env.app.watched.open().unwrap();
+        record.files.get_mut(&note).unwrap().output = None;
+        record.save().unwrap();
+        drop(record);
+        env.app.store.remove(&job.id).unwrap();
+        env.app.watched.finished(&env.app.store, &job).unwrap();
+        let record = env.app.watched.open().unwrap();
+        assert_eq!(record.files[&note].output, job.output);
+    }
+
+    #[tokio::test]
+    async fn without_an_output_folder_a_moved_note_leaves_its_output() {
+        let (mut env, inbox) = watching().await;
+        fs::create_dir(inbox.join("Work")).unwrap();
+        save_note(&inbox.join("Plan.pdf"), "1");
+        scan(&env.app);
+        env.finished().await;
+        fs::rename(inbox.join("Plan.pdf"), inbox.join("Work/Plan.pdf")).unwrap();
+        assert!(!scan(&env.app));
+        assert!(inbox.join("Plan.md").exists());
     }
 
     #[tokio::test]

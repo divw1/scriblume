@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::Serialize;
 
 use crate::backend::{self, Api, BackendError, Detection, ManagedServer, ServerConfig};
-use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Previous, Worker};
+use crate::jobs::{Job, JobError, JobStore, NewJob, Notify, Output, OutputDir, Previous, Worker};
 use crate::models::{self, DownloadError, Progress, Recommendation, Tier};
 use crate::postprocess::merge_lines;
 use crate::settings::{Backend, Settings, SettingsError};
@@ -287,11 +287,12 @@ impl App {
         previous: Previous,
     ) -> Result<Job> {
         let settings = self.settings();
+        let output_dir = output_dir(&settings, &source, previous.output.as_ref());
         let backend = settings.backend.ok_or(AppError::NotSetUp)?;
         self.page_count(&source)?; // so that an error names this file and not the job's copy
         let new = NewJob {
+            output_dir,
             source,
-            output_dir: settings.output_dir,
             format: settings.format,
             frontmatter: settings.frontmatter,
             model: model_name(&backend),
@@ -456,7 +457,7 @@ impl App {
         ocr: backend::Backend,
     ) -> Result<()> {
         let notify = self.notify.clone();
-        let watched = self.watched.clone();
+        let (watched, store) = (self.watched.clone(), self.store.clone());
         // Under the lock, so a job added meanwhile is either listed by the new worker or sees
         // it and queues itself (twice is harmless: a finished job is skipped).
         let mut engine = self.engine();
@@ -467,7 +468,7 @@ impl App {
             Box::new(move |job| {
                 if job.is_finished() {
                     // If this fails, the file's next version gets a new file: nothing is lost.
-                    let _ = watched.finished(job);
+                    let _ = watched.finished(&store, job);
                 }
                 notify(job)
             }),
@@ -511,6 +512,28 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> AppError {
     let path = path.to_owned();
     move |source| AppError::Io { path, source }
+}
+
+/// Where the output of the file at `source` goes, or `None` for next to it. The output folder gets
+/// the same subfolders as the watch folder. Files from elsewhere go straight into it, or stay with
+/// their `earlier` output, which may date from when their folder was watched.
+pub(crate) fn output_dir(
+    settings: &Settings,
+    source: &Path,
+    earlier: Option<&Output>,
+) -> Option<OutputDir> {
+    let root = settings.output_dir.clone()?;
+    let watch_dir = settings.watch_dir.as_deref();
+    let dir = match watch_dir.and_then(|dir| source.strip_prefix(dir).ok()?.parent()) {
+        Some(subfolder) if subfolder != Path::new("") => root.join(subfolder),
+        Some(_) => root.clone(),
+        None => earlier
+            .and_then(|output| output.path.parent())
+            .filter(|dir| dir.starts_with(&root))
+            .unwrap_or(&root)
+            .to_owned(),
+    };
+    Some(OutputDir { root, dir })
 }
 
 /// The model's name, for the output's frontmatter.
@@ -589,10 +612,18 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn finished(&mut self) -> Job {
+            self.until(Job::is_finished).await
+        }
+
+        pub(crate) async fn paused(&mut self) -> Job {
+            self.until(|job| job.paused.is_some()).await
+        }
+
+        async fn until(&mut self, reached: impl Fn(&Job) -> bool) -> Job {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let job = self.updates.recv().await.expect("worker stopped");
-                    if job.is_finished() {
+                    if reached(&job) {
                         return job;
                     }
                 }
