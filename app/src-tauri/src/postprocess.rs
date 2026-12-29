@@ -28,6 +28,59 @@ pub fn merge_lines(text: &str) -> String {
     out.join("\n")
 }
 
+/// Marks the lines of raw OCR text that are `printed` (the model's list, one per line), so that
+/// `merge_lines` leaves them alone. A line that is all printed becomes a heading. One that only
+/// starts with printed text is a label with its value. Plain text only gets blank lines around them.
+pub fn mark_printed(text: &str, printed: &str, format: Format) -> String {
+    let mut items: Vec<&str> = printed
+        .lines()
+        .map(|item| {
+            item.trim_start_matches(|c| is_py_space(c) || matches!(c, '-' | '•' | '*' | '#'))
+                .trim_end_matches(|c| is_py_space(c) || c == ':')
+        })
+        .filter(|item| {
+            let sentence = item.ends_with(['.', ',', ';']);
+            *item != "NONE" && !sentence && item.chars().any(char::is_alphanumeric)
+        })
+        .collect();
+    // Longest first, so that "Date" can't take the line of "Date of birth".
+    items.sort_by_key(|item| std::cmp::Reverse(item.len()));
+
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_matches(is_py_space)).collect();
+    // How much of each line is printed, in bytes. Each item marks one line.
+    let mut marked: Vec<Option<usize>> = vec![None; lines.len()];
+    for item in items {
+        let find = |matches: &dyn Fn(&str) -> bool| {
+            (0..lines.len()).find(|&i| marked[i].is_none() && matches(lines[i]))
+        };
+        let labels = |line: &str| {
+            line.strip_prefix(item)
+                .is_some_and(|value| value.starts_with(|c| is_py_space(c) || c == ':'))
+        };
+        if let Some(i) = find(&|line| line == item).or_else(|| find(&labels)) {
+            marked[i] = Some(item.len());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut after_marked = false;
+    for (line, mark) in lines.into_iter().zip(marked) {
+        let gap = (mark.is_some() || after_marked) && !line.is_empty();
+        if gap && out.last().is_some_and(|last| !last.is_empty()) {
+            out.push(String::new());
+        }
+        after_marked = mark.is_some();
+        out.push(match mark {
+            Some(length) if format == Format::Markdown => match line.split_at(length) {
+                (heading, "") => format!("## {heading}"),
+                (label, value) => format!("**{label}**{value}"),
+            },
+            _ => line.to_owned(),
+        });
+    }
+    out.join("\n")
+}
+
 fn flush(out: &mut Vec<String>, sentence: &mut Vec<&str>) {
     if !sentence.is_empty() {
         out.push(sentence.join(" "));
@@ -124,7 +177,8 @@ pub struct Meta {
 }
 
 /// Builds the output file from the pages, laid out as the old Python CLI did. Page text is used as is:
-/// merging happens once per page, before this, so the user's edits are not merged again.
+/// merging happens once per page, before this, so the user's edits are not merged again. Only its
+/// headings go one level down when there are page headings above them.
 ///
 /// One deliberate difference from the old CLI besides `tags` and `ocr_method`: frontmatter values are
 /// quoted, so file names like `Meeting: plan` or `#ideas` still give valid YAML.
@@ -140,7 +194,19 @@ pub fn assemble(pages: &[PageText], opts: &OutputOptions, meta: &Meta) -> String
                 PageText::Failed => format!("<!-- page {n}: OCR failed -->"),
             };
             match opts.format {
-                Format::Markdown if several => format!("## Page {n}\n\n{text}"),
+                Format::Markdown if several => {
+                    let lines = text.split('\n').map(|line| {
+                        let heading = line.trim_start_matches('#').starts_with(' ');
+                        let deeper = if heading && line.starts_with('#') {
+                            "#"
+                        } else {
+                            ""
+                        };
+                        format!("{deeper}{line}")
+                    });
+                    let text = lines.collect::<Vec<_>>().join("\n");
+                    format!("## Page {n}\n\n{text}")
+                }
                 Format::Markdown => text,
                 Format::Text => format!("--- Page {n} ---\n{text}"),
             }
@@ -201,6 +267,72 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn printed_lines_become_headings_and_labels() {
+        let text = "Date 1.2.2026\nMood: 5 / 5\n\nGrateful for\n\nBest thing\na walk in\nthe park\n\
+            Notes\nNotes from the call";
+        let printed = "- Date\nMood\n/\nGrateful for\nBest thing\nNotes\nOther";
+        let marked = |format| merge_lines(&mark_printed(text, printed, format));
+        assert_eq!(
+            marked(Format::Markdown),
+            "**Date** 1.2.2026\n\n**Mood**: 5 / 5\n\n## Grateful for\n\n## Best thing\n\n\
+             a walk in the park\n\n## Notes\n\nNotes from the call"
+        );
+        assert_eq!(
+            marked(Format::Text),
+            "Date 1.2.2026\n\nMood: 5 / 5\n\nGrateful for\n\nBest thing\n\n\
+             a walk in the park\n\nNotes\n\nNotes from the call"
+        );
+    }
+
+    #[test]
+    fn each_printed_item_marks_one_line() {
+        for (text, printed, expected) in [
+            (
+                "Date of birth 1.1.\nDate 2.2.",
+                "Date\nDate of birth",
+                "**Date of birth** 1.1.\n\n**Date** 2.2.",
+            ),
+            (
+                "To do call\nTo do write\nTo do",
+                "To do\nTo do\nTo do",
+                "**To do** call\n\n**To do** write\n\n## To do",
+            ),
+            ("Work\n\n- gym\nWork", "Work", "## Work\n\n- gym\nWork"),
+            (
+                "Date:1.2.\nMood:",
+                "Date:\nMood:",
+                "**Date**:1.2.\n\n**Mood**:",
+            ),
+        ] {
+            assert_eq!(mark_printed(text, printed, Format::Markdown), expected);
+        }
+    }
+
+    #[test]
+    fn other_lines_stay_as_they_are() {
+        let text = "Dates are nice\n\n\nWrite three things.\nNONE";
+        for printed in [
+            "",
+            "NONE",
+            "Date",
+            "Write three things.",
+            "Dates are nice, really",
+        ] {
+            assert_eq!(mark_printed(text, printed, Format::Markdown), text);
+        }
+    }
+
+    #[test]
+    fn headings_go_below_page_headings() {
+        let page = "## Plan\n\nGo. #tag\n#tag\n\n### Notes";
+        assert_eq!(run(&[done(page)], Format::Markdown, false), page);
+        assert_eq!(
+            run(&[done(page), done("Two.")], Format::Markdown, false),
+            "## Page 1\n\n### Plan\n\nGo. #tag\n#tag\n\n#### Notes\n\n## Page 2\n\nTwo."
+        );
     }
 
     fn meta() -> Meta {

@@ -115,6 +115,9 @@ ocr_method: "Qwen3-VL 8B Instruct"
 Single-page notes have no page headings. A page the model couldn't read gets a `<!-- page N: OCR failed -->` marker
 that you can fill in during review.
 
+Printed headings on a page, such as those of a journal template, become Markdown headings, and printed labels such as
+"Date" become bold. This needs the Standard model: Light can't tell print from handwriting.
+
 ### Tips for good results
 
 - **Write in print.** Print handwriting comes out nearly perfect. Cursive works, but the models swap similar-looking
