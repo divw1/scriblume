@@ -109,6 +109,19 @@ impl Renderer {
         Ok((0..page_total(&doc)).map(fingerprint).collect())
     }
 
+    /// Whether the page at zero-based `index` is a single colour. Ruled lines count as content,
+    /// because they can't be told from writing.
+    pub fn is_blank(&self, path: impl AsRef<Path>, index: usize) -> Result<bool, PdfError> {
+        let doc = self.open(path.as_ref())?;
+        let count = page_total(&doc);
+        if index >= count {
+            return Err(PdfError::PageOutOfRange { index, count });
+        }
+        let image = draw(&doc, index, COMPARE_PX)?;
+        let first = image.get_pixel(0, 0);
+        Ok(image.pixels().all(|pixel| pixel == first))
+    }
+
     fn open(&self, path: &Path) -> Result<PdfDocument<'static>, PdfError> {
         let file = File::open(path).map_err(|source| PdfError::Read {
             path: path.to_owned(),
@@ -160,7 +173,8 @@ pub(crate) mod tests {
         resources().join("sample.pdf")
     }
 
-    /// A PDF with a page for each byte of `pages`. Pages with the same one look the same.
+    /// A PDF with a page for each byte of `pages`. Pages with the same one look the same, and 0 is
+    /// a blank page.
     pub(crate) fn with_pages(pages: &str) -> Vec<u8> {
         let kids: String = (0..pages.len())
             .map(|i| format!("{} 0 R ", 3 + 2 * i))
@@ -170,7 +184,10 @@ pub(crate) mod tests {
             format!("<</Type/Pages/Count {}/Kids[{kids}]>>", pages.len()),
         ];
         for (i, page) in pages.bytes().enumerate() {
-            let draw = format!("20 20 {page} 9 re f");
+            let draw = match page {
+                0 => String::new(),
+                width => format!("20 20 {width} 9 re f"),
+            };
             objects.push(format!(
                 "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents {} 0 R>>",
                 4 + 2 * i
@@ -218,6 +235,16 @@ pub(crate) mod tests {
         assert_eq!(found, renderer().fingerprints(sample()).unwrap());
         assert_eq!(found.len(), 2);
         assert!(found[0].is_some() && found[1].is_some() && found[0] != found[1]);
+    }
+
+    #[test]
+    fn pages_of_one_colour_are_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Blank.pdf");
+        std::fs::write(&path, with_pages("a\0")).unwrap();
+        assert!(!renderer().is_blank(&path, 0).unwrap());
+        assert!(renderer().is_blank(&path, 1).unwrap());
+        assert!(!renderer().is_blank(sample(), 0).unwrap());
     }
 
     #[test]
