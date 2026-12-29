@@ -159,7 +159,7 @@
         New and changed PDFs and .note files (Supernote) in this folder and its subfolders are converted
         automatically while the app is open. An updated file replaces its earlier output. If you edited that
         output, the new version is saved beside it. If a folder holds a .note file and a PDF of the same name,
-        only the .note file is converted.
+        only the .note file is converted. If you chose an output folder, it gets the same subfolders.
       </p>
       <div class="actions">
         <button onclick={chooseWatchFolder} disabled={savingFolder}>

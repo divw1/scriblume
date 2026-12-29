@@ -89,8 +89,10 @@ file. If the file is no longer in the list, add it again first.
 If the app can't read a `.note` file, for example after an update of the tablet, export the note as a PDF. Files from
 the oldest devices, and `.note` files from other apps, aren't supported.
 
-The output goes next to each file, or to a folder you choose. In **Settings** you can switch models, choose plain
-text instead of Markdown, and turn the frontmatter off.
+The output goes next to each file, or to a folder you choose. In that folder, notes from the watch folder keep their
+subfolders: `Work/Plan.note` becomes `Work/Plan.md`. If you move a note to another subfolder, its output moves along,
+unless you edited it outside the app. In **Settings** you can switch models, choose plain text instead of Markdown, and
+turn the frontmatter off.
 
 ### Output
 

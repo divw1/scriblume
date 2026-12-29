@@ -50,7 +50,9 @@ merging to `main`, not on PRs):
    `source.rs`), so only the others are read. For that, "Clear finished" hides a file's latest job and "Remove" deletes it.
 
 `watch.rs` checks the watch folder every minute, queues new and changed files, and keeps `watched.json` (which file
-gave which output). A `.note` and a PDF of the same name share one output, and the `.note` is the one converted.
+gave which output). With an output folder, outputs get the subfolders of the watch folder, and unedited ones move along
+with their note (`move_output` in `jobs.rs`). A `.note` and a PDF of the same name share one output, and the `.note` is
+the one converted.
 
 `tablet.rs` checks a writing tablet's built-in file server every 5 minutes (GET requests only) and copies new and changed
 notes to the watch folder, which does the rest. `tablet.json` keeps which versions were seen and where they were
