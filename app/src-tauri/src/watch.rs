@@ -815,7 +815,13 @@ mod tests {
 
     /// How many pages the model read, without the self-test's.
     async fn pages_read(env: &Env) -> usize {
-        env.ollama.received_requests().await.unwrap().len() - 1
+        let requests = env.ollama.received_requests().await.unwrap();
+        // The question about printed text that follows each page has more messages.
+        let read = requests.iter().filter(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["messages"].as_array().is_some_and(|m| m.len() == 1)
+        });
+        read.count() - 1
     }
 
     #[tokio::test]

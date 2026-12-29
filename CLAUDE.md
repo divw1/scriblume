@@ -40,10 +40,11 @@ merging to `main`, not on PRs):
 1. `source.rs`: file → per-page PNGs, at a fixed long-edge pixel size per model. It picks the reader: `pdf.rs` (pdfium)
    or `note.rs` (our own, for an undocumented format; check changes with a real file, which never goes in the repo).
 2. `backend.rs`: each image → the managed `llama-server` (OpenAI-style API) or Ollama (native `/api/chat`), with the
-   prompt from `prompt.txt`.
-3. `postprocess.rs`: `merge_lines` joins lines that end mid-sentence (line doesn't end with punctuation), keeping
-   list items (`→`, `①–⑳`, `-`, `•`, numbered) and blank lines. Expected behaviour is in
-   `tests/fixtures/postprocess.json`; edit it by hand to change the behaviour.
+   prompt from `prompt.txt`. A follow-up question then asks which headings and labels are printed (not for GLM-OCR,
+   which can only transcribe). Asking that in the main prompt didn't work reliably.
+3. `postprocess.rs`: `mark_printed` turns those into headings and bold labels. `merge_lines` joins lines that end
+   mid-sentence (line doesn't end with punctuation), keeping list items (`→`, `①–⑳`, `-`, `•`, numbered) and blank
+   lines. Expected behaviour is in `tests/fixtures/postprocess.json`; edit it by hand to change the behaviour.
 4. `jobs.rs`: on-disk job queue (resume after quit, retries, review edits, conflict check by SHA-256), writes the
    output file. A new version of a file takes over the text of the pages that look the same (`fingerprints` in
    `source.rs`), so only the others are read. For that, "Clear finished" hides a file's latest job and "Remove" deletes it.

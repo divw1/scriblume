@@ -27,7 +27,9 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, BackendError};
 use crate::models::hex;
-use crate::postprocess::{Format, Meta, OutputOptions, PageText, assemble, merge_lines};
+use crate::postprocess::{
+    Format, Meta, OutputOptions, PageText, assemble, mark_printed, merge_lines,
+};
 use crate::source::{FileType, Renderer, SourceError};
 
 const JOB_FILE: &str = "job.json";
@@ -35,11 +37,26 @@ const JOB_FILE: &str = "job.json";
 /// Turns a page image into text. [`Backend`] in the app, a fake in tests.
 pub trait Ocr: Send + Sync {
     fn ocr_page<'a>(&'a self, png: &'a [u8]) -> BoxFuture<'a, Result<String, BackendError>>;
+
+    /// The printed headings and labels on a page that was read as `text`, one per line.
+    fn printed_text<'a>(
+        &'a self,
+        png: &'a [u8],
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<String, BackendError>>;
 }
 
 impl Ocr for Backend {
     fn ocr_page<'a>(&'a self, png: &'a [u8]) -> BoxFuture<'a, Result<String, BackendError>> {
         Box::pin(Backend::ocr_page(self, png))
+    }
+
+    fn printed_text<'a>(
+        &'a self,
+        png: &'a [u8],
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
+        Box::pin(Backend::printed_text(self, png, text))
     }
 }
 
@@ -289,7 +306,8 @@ impl JobStore {
     fn reuse_pages(&self, job: &mut Job, old: &Job) -> bool {
         let usable = |i: &usize| {
             old.pages.get(*i) == Some(&PageState::Done)
-                && (old.corrected.contains(i) || old.model == job.model)
+                && (old.corrected.contains(i)
+                    || (old.model == job.model && old.format == job.format))
         };
         let mut used = BTreeSet::new();
         for index in 0..job.pages.len() {
@@ -973,8 +991,9 @@ impl Run {
         })
     }
 
-    /// Render → OCR (retried once) → line merging → saved. Reuses an image or text saved before
-    /// a crash. Blank pages skip the model, which would repeat parts of the prompt.
+    /// Render → OCR (retried once) → marking printed lines → line merging → saved. Reuses an image
+    /// or text saved before a crash. Blank pages skip the model, which would repeat parts of the
+    /// prompt.
     async fn page(&self, job: &Job, index: usize) -> Result<Outcome, JobError> {
         if self.store.page_file(&job.id, index, "md").exists() {
             return Ok(Outcome::Saved);
@@ -994,7 +1013,15 @@ impl Run {
             result = self.ocr.ocr_page(&png).await;
         }
         Ok(match result {
-            Ok(raw) => Outcome::Text(merge_lines(&raw)),
+            Ok(raw) if raw.trim().is_empty() => Outcome::Text(String::new()),
+            Ok(raw) => {
+                let printed = match self.ocr.printed_text(&png, &raw).await {
+                    Err(e) if pauses(&e) => return Ok(Outcome::Pause(e.to_string())),
+                    // Without an answer, printed lines are merged like the others.
+                    answer => answer.unwrap_or_default(),
+                };
+                Outcome::Text(merge_lines(&mark_printed(&raw, &printed, job.format)))
+            }
             Err(e) if pauses(&e) => Outcome::Pause(e.to_string()),
             Err(e) => Outcome::Failed(e.to_string()),
         })
@@ -1021,6 +1048,8 @@ mod tests {
     struct FakeOcr {
         calls: AtomicUsize,
         script: Box<Script>,
+        /// The printed text on each page, or `None` if the server is gone by then.
+        printed: Option<&'static str>,
     }
 
     impl FakeOcr {
@@ -1030,6 +1059,7 @@ mod tests {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 script: Box::new(script),
+                printed: Some("NONE"),
             })
         }
 
@@ -1053,6 +1083,15 @@ mod tests {
                     None => std::future::pending().await,
                 }
             })
+        }
+
+        fn printed_text<'a>(
+            &'a self,
+            _png: &'a [u8],
+            _text: &'a str,
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
+            let gone = || BackendError::Unreachable("test".into());
+            Box::pin(async move { self.printed.map(str::to_owned).ok_or_else(gone) })
         }
     }
 
@@ -1232,6 +1271,42 @@ mod tests {
             assert_eq!(text(1).as_deref(), Some(""));
             assert!(env.store.page_image(&job.id, 1).unwrap().is_file());
         }
+    }
+
+    #[tokio::test]
+    async fn printed_lines_become_headings_and_are_not_merged() {
+        let env = Env::new();
+        let ocr = Arc::new(FakeOcr {
+            calls: AtomicUsize::new(0),
+            script: Box::new(|_| Some(Ok("Grateful for\na sunny\nday".into()))),
+            printed: Some("Grateful for"),
+        });
+        let (worker, mut updates) = env.worker(ocr);
+        let job = worker.add(env.new_job()).unwrap();
+        until(&mut updates, Job::is_finished).await;
+        assert_eq!(
+            env.store.page_text(&job.id, 0).unwrap().as_deref(),
+            Some("## Grateful for\n\na sunny day")
+        );
+        let page = "### Grateful for\n\na sunny day";
+        assert_eq!(
+            fs::read_to_string(env.output()).unwrap(),
+            format!("## Page 1\n\n{page}\n\n## Page 2\n\n{page}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_waits_if_the_server_stops_before_the_question_about_print() {
+        let env = Env::new();
+        let ocr = Arc::new(FakeOcr {
+            calls: AtomicUsize::new(0),
+            script: Box::new(|_| Some(Ok("Text.".into()))),
+            printed: None,
+        });
+        let (worker, mut updates) = env.worker(ocr);
+        worker.add(env.new_job()).unwrap();
+        let job = until(&mut updates, |job| job.paused.is_some()).await;
+        assert_eq!(job.pages, vec![PageState::Pending; 2]);
     }
 
     #[tokio::test]
@@ -1758,6 +1833,21 @@ mod tests {
         assert_eq!(read, 2);
         assert_eq!(env.texts(&second), ["a2", "Fixed.", "c2"]);
         assert_eq!(second.output.unwrap().path, env.output());
+    }
+
+    #[test]
+    fn another_format_reads_the_pages_again() {
+        let env = Env::new();
+        let (first, _) = env.read(&env.next(None, "ab"), "1");
+        let new = NewJob {
+            format: Format::Text, // no Markdown headings in it
+            previous: Previous {
+                job: Some(first.id),
+                ..Previous::default()
+            },
+            ..env.new_job()
+        };
+        assert_eq!(env.create_with(new, "ab").reused, 0);
     }
 
     #[test]

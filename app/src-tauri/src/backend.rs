@@ -21,6 +21,13 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 /// The OCR prompt, unchanged from the retired Python CLI, so its accuracy carries over.
 pub const PROMPT: &str = include_str!("prompt.txt");
 
+/// Asked after a page is read. As part of [`PROMPT`] it was mostly ignored.
+const PRINTED_PROMPT: &str = "Which headings and field labels on this page are printed in a \
+    typeset font, as on a form or a journal template? List each one on its own line, without \
+    anything handwritten and without printed sentences. If there are none, answer only: NONE";
+/// Enough for a page full of labels.
+const PRINTED_MAX_TOKENS: u32 = 1000;
+
 pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 /// Ollama models known to work, best first.
 pub const OLLAMA_MODELS: &[&str] = &["qwen3-vl:8b-instruct", "glm-ocr"];
@@ -93,7 +100,30 @@ impl Backend {
 
     /// Transcribes one page image (PNG bytes). Returns the model's raw text.
     pub async fn ocr_page(&self, png: &[u8]) -> Result<String, BackendError> {
-        let (url, body) = self.request(png);
+        self.send(self.request(png)).await
+    }
+
+    /// Asks which headings and labels on a page are printed, one per line, given the `text` that
+    /// `ocr_page` returned for it. As a follow-up, so the server doesn't process the image again.
+    /// Empty for GLM-OCR, which can only transcribe.
+    pub async fn printed_text(&self, png: &[u8], text: &str) -> Result<String, BackendError> {
+        if self.model.to_lowercase().starts_with("glm-ocr") {
+            return Ok(String::new());
+        }
+        let (url, mut body) = self.request(png);
+        if let Some(messages) = body["messages"].as_array_mut() {
+            messages.push(json!({"role": "assistant", "content": text}));
+            messages.push(json!({"role": "user", "content": PRINTED_PROMPT}));
+        }
+        match self.api {
+            Api::LlamaServer => body["max_tokens"] = PRINTED_MAX_TOKENS.into(),
+            Api::Ollama => body["options"]["num_predict"] = PRINTED_MAX_TOKENS.into(),
+        }
+        self.send((url, body)).await
+    }
+
+    /// Returns the model's answer.
+    async fn send(&self, (url, body): (String, Value)) -> Result<String, BackendError> {
         let response = self
             .http
             .post(&url)
@@ -499,6 +529,41 @@ mod tests {
             ]}],
         });
         assert_eq!(request_body(&server).await, expected);
+    }
+
+    #[tokio::test]
+    async fn printed_text_is_asked_as_a_follow_up() {
+        let answer = json!({
+            "message": {"content": "Date"},
+            "choices": [{"message": {"content": "Date"}}],
+        });
+        for (api, path) in [
+            (Api::Ollama, "/api/chat"),
+            (Api::LlamaServer, "/v1/chat/completions"),
+        ] {
+            let response = ResponseTemplate::new(200).set_body_json(&answer);
+            let server = serve(path, response).await;
+            let backend = Backend::new(api, server.uri(), "qwen3-vl:8b-instruct");
+            assert_eq!(backend.printed_text(PNG, "Date 1").await.unwrap(), "Date");
+
+            let body = request_body(&server).await;
+            let limit = match api {
+                Api::Ollama => &body["options"]["num_predict"],
+                Api::LlamaServer => &body["max_tokens"],
+            };
+            assert_eq!(*limit, PRINTED_MAX_TOKENS);
+            // Starts exactly like the first request, which the server still has in memory.
+            assert_eq!(body["messages"][0], backend.request(PNG).1["messages"][0]);
+            assert_eq!(
+                body["messages"][1],
+                json!({"role": "assistant", "content": "Date 1"})
+            );
+            assert_eq!(body["messages"][2]["content"], PRINTED_PROMPT);
+        }
+        for model in ["glm-ocr:latest", "GLM-OCR-Q8_0"] {
+            let backend = Backend::new(Api::Ollama, closed_url(), model);
+            assert_eq!(backend.printed_text(PNG, "Date 1").await.unwrap(), "");
+        }
     }
 
     #[tokio::test]
