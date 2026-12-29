@@ -85,11 +85,7 @@ pub fn render(path: &Path, index: usize, long_edge_px: u32) -> Result<Vec<u8>, N
         return Err(NoteError::InvalidSize);
     }
     let note = Note::open(path)?;
-    let count = note.pages.len();
-    let &address = note
-        .pages
-        .get(index)
-        .ok_or(NoteError::PageOutOfRange { index, count })?;
+    let address = note.address(index)?;
     let page = note.page(address).map_err(|source| match source {
         Damage::Read(source) => NoteError::Read {
             path: path.to_owned(),
@@ -108,6 +104,14 @@ pub fn fingerprints(path: &Path) -> Result<Vec<Option<String>>, NoteError> {
     let note = Note::open(path)?;
     let pages = note.pages.iter();
     Ok(pages.map(|&at| note.fingerprint(at).ok()).collect())
+}
+
+/// Whether nothing is written on the page at zero-based `index`. Its template doesn't count.
+pub fn is_blank(path: &Path, index: usize) -> Result<bool, NoteError> {
+    let note = Note::open(path)?;
+    let address = note.address(index)?;
+    note.is_blank(address)
+        .map_err(|source| NoteError::Page { index, source })
 }
 
 type Tags = HashMap<String, String>;
@@ -150,6 +154,13 @@ impl Note {
             },
         })?;
         Ok(note)
+    }
+
+    /// The address of the page at zero-based `index`.
+    fn address(&self, index: usize) -> Result<usize, NoteError> {
+        let count = self.pages.len();
+        let address = self.pages.get(index).copied();
+        address.ok_or(NoteError::PageOutOfRange { index, count })
     }
 
     fn find_pages(&self) -> Result<Vec<usize>, Damage> {
@@ -242,6 +253,16 @@ impl Note {
             hash.update(layer.bitmap);
         }
         Ok(hex(&hash.finalize()))
+    }
+
+    fn is_blank(&self, at: usize) -> Result<bool, Damage> {
+        let (layers, _) = self.layers(at)?;
+        let mut written = layers.iter().filter(|layer| !layer.background);
+        Ok(written.all(|layer| {
+            let runs = layer.bitmap.as_chunks::<2>().0;
+            !layer.bitmap.starts_with(PNG_SIGNATURE)
+                && runs.iter().all(|&[code, _]| self.shade(code) == CLEAR)
+        }))
     }
 
     /// Draws the page's visible layers over each other on white, at the size they are stored in.
@@ -660,6 +681,26 @@ pub(crate) mod tests {
         let blank: [(&str, &[u8]); 1] = [("BGLAYER", &[NONE, 0xff])];
         let page = draw(20260016, "<PAGESTYLE:style_white>", &blank).unwrap();
         assert_eq!(ends(&page), (255, 255));
+    }
+
+    #[test]
+    fn pages_without_writing_are_blank() {
+        let blank = |tags: &str, layers: &[(&str, &[u8])]| {
+            let mut note = Builder::new(20260016);
+            let page = note.page(tags, layers);
+            is_blank(save(&note.finish(&[page])).path(), 0).unwrap()
+        };
+        let (ink, clear) = (upper_half(INK, LARGE), pack(&[(NONE, LARGE)]));
+        let template = ("BGLAYER", &ink[..]);
+        assert!(blank("", &[]));
+        assert!(blank("", &[template]));
+        assert!(blank("", &[("MAINLAYER", &clear), template]));
+        assert!(!blank("", &[("MAINLAYER", &ink), template]));
+        assert!(!blank("", &[("LAYER1", &ink), ("MAINLAYER", &clear)]));
+        let dot = pack(&[(NONE, 5000), (INK, 1), (NONE, LARGE - 5001)]);
+        assert!(!blank("", &[("MAINLAYER", &dot)]));
+        let hidden = r##"<LAYERINFO:[{"layerId"#1,"isVisible"#false}]>"##;
+        assert!(blank(hidden, &[("LAYER1", &ink), ("MAINLAYER", &clear)]));
     }
 
     #[test]

@@ -93,6 +93,15 @@ impl Renderer {
         })
     }
 
+    /// Whether there is nothing to read on the page at zero-based `index`.
+    pub fn is_blank(&self, path: impl AsRef<Path>, index: usize) -> Result<bool, SourceError> {
+        let path = path.as_ref();
+        Ok(match FileType::of(path) {
+            Some(FileType::Note) => note::is_blank(path, index)?,
+            _ => self.pdf.is_blank(path, index)?,
+        })
+    }
+
     /// A fingerprint of each page, or `None` where a page can't be read. Pages with the same one
     /// look the same. Only for comparing files of the same type.
     pub fn fingerprints(&self, path: impl AsRef<Path>) -> Result<Vec<Option<String>>, SourceError> {

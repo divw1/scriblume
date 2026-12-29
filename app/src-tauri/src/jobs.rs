@@ -937,13 +937,27 @@ impl Run {
         Ok(())
     }
 
+    /// The file to read the job's pages from.
+    fn source(&self, job: &Job) -> PathBuf {
+        let copy = self.store.source_copy(job);
+        if copy.exists() {
+            copy
+        } else {
+            job.source.clone() // a job from an older version
+        }
+    }
+
+    /// Whether there is nothing to read on a page. If that can't be told, the model gets it.
+    async fn is_blank(&self, job: &Job, index: usize) -> bool {
+        let (renderer, source) = (self.renderer.clone(), self.source(job));
+        tokio::task::spawn_blocking(move || renderer.is_blank(source, index))
+            .await
+            .is_ok_and(|blank| blank.unwrap_or(false))
+    }
+
     /// Renders and saves a page's image. Or, as the inner error, says how the page went instead.
     async fn render(&self, job: &Job, index: usize) -> Result<Result<Vec<u8>, Outcome>, JobError> {
-        let renderer = self.renderer.clone();
-        let mut source = self.store.source_copy(job);
-        if !source.exists() {
-            source = job.source.clone(); // a job from an older version
-        }
+        let (renderer, source) = (self.renderer.clone(), self.source(job));
         let px = job.render_px;
         let rendered =
             tokio::task::spawn_blocking(move || renderer.render(source, index, px)).await;
@@ -960,7 +974,7 @@ impl Run {
     }
 
     /// Render → OCR (retried once) → line merging → saved. Reuses an image or text saved before
-    /// a crash.
+    /// a crash. Blank pages skip the model, which would repeat parts of the prompt.
     async fn page(&self, job: &Job, index: usize) -> Result<Outcome, JobError> {
         if self.store.page_file(&job.id, index, "md").exists() {
             return Ok(Outcome::Saved);
@@ -972,6 +986,9 @@ impl Run {
                 Err(outcome) => return Ok(outcome),
             },
         };
+        if self.is_blank(job, index).await {
+            return Ok(Outcome::Text(String::new()));
+        }
         let mut result = self.ocr.ocr_page(&png).await;
         if matches!(&result, Err(e) if !pauses(e)) {
             result = self.ocr.ocr_page(&png).await;
@@ -1191,6 +1208,30 @@ mod tests {
             env.store.page_text(&job.id, 0).unwrap().as_deref(),
             Some("one two.")
         );
+    }
+
+    #[tokio::test]
+    async fn blank_pages_get_no_text_and_skip_the_model() {
+        let env = Env::new();
+        let (note, pdf) = (env.dir.path().join("A.note"), env.dir.path().join("B.pdf"));
+        fs::write(&note, crate::note::tests::with_pages("a\0")).unwrap();
+        fs::write(&pdf, crate::pdf::tests::with_pages("a\0")).unwrap();
+        for source in [note, pdf] {
+            let ocr = FakeOcr::ok();
+            let (worker, mut updates) = env.worker(ocr.clone());
+            let new = NewJob {
+                source,
+                ..env.new_job()
+            };
+            let job = worker.add(new).unwrap();
+            let done = until(&mut updates, Job::is_finished).await;
+            assert_eq!(ocr.calls(), 1);
+            assert_eq!(done.pages, vec![PageState::Done; 2]);
+            let text = |index| env.store.page_text(&job.id, index).unwrap();
+            assert_eq!(text(0).as_deref(), Some("Text 1."));
+            assert_eq!(text(1).as_deref(), Some(""));
+            assert!(env.store.page_image(&job.id, 1).unwrap().is_file());
+        }
     }
 
     #[tokio::test]
