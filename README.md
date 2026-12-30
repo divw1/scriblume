@@ -2,12 +2,15 @@
 
 # Scriblume
 
-Turn handwritten PDFs into Markdown on your own computer. Export your notes from a writing tablet, or any other app
-that saves digital handwriting as PDF, drop them into Scriblume, and get text you can search, edit and keep in
-Obsidian. Nothing leaves your machine.
+Turn handwritten notes into Markdown on your own computer, so you can search, edit and keep them in Obsidian. A model on
+your machine reads your handwriting, and your notes are never uploaded.
 
-Also supports `.note` files (Supernote), without exporting them first. Tested with a note from a Manta; other recent
-models should work too, but haven't been tested.
+- **PDFs** from a writing tablet, or from any other app that saves digital handwriting as PDF.
+- **`.note` files** (Supernote), without exporting them first. Tested with a note from a Manta; other recent models
+  should work too, but haven't been tested.
+- **Automatic, if you like.** Scriblume can watch a folder and convert new and changed notes, and copy them from some
+  writing tablets over Wi-Fi.
+- **Easy to check.** Compare each page with its text side by side, and correct what the model got wrong.
 
 ## Download
 
