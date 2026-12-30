@@ -109,7 +109,7 @@ enum EngineState {
     Stopped,
     /// Unloaded because there was no work. The next job starts it again.
     Unloaded,
-    Running(Engine),
+    Running(Box<Engine>),
 }
 
 impl EngineState {
@@ -588,12 +588,12 @@ impl App {
                 notify(job)
             }),
         )?;
-        *engine = EngineState::Running(Engine {
+        *engine = EngineState::Running(Box::new(Engine {
             backend,
             last_active,
             worker,
             _server: server,
-        });
+        }));
         let _ = self.wake.send(());
         Ok(())
     }
