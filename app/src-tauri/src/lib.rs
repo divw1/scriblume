@@ -109,7 +109,7 @@ pub fn run() {
             // Managed state isn't dropped on exit, so stop llama-server here.
             RunEvent::Exit => {
                 if let Some(app) = handle.try_state::<App>() {
-                    app.stop_backend();
+                    app.shut_down();
                 }
             }
             // A click on the Dock icon, or opening the app again.

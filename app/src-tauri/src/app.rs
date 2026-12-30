@@ -271,22 +271,44 @@ impl App {
         drop(engine);
     }
 
+    /// Like `stop_backend`, for when the app quits: also stops a server that is still starting,
+    /// which nothing else would.
+    pub fn shut_down(&self) {
+        self.stop_backend();
+        backend::stop_orphan(&self.pid_file(), &self.llama_dir());
+    }
+
     /// Unloads the model once there has been no work for a while, as it takes up gigabytes of
-    /// memory, and starts it again for the next job. Runs for as long as the app does. `report` is
-    /// called when a start begins, with `None`, and with its result.
+    /// memory, and starts it again for the next job. If that fails, it tries again after the same
+    /// time, or for the job after. Runs for as long as the app does. `report` is called when a start
+    /// begins, with `None`, and with its result.
     pub async fn unload_when_idle(&self, report: impl Fn(Option<Result<()>>)) {
         self.unload_after(UNLOAD_AFTER, report).await
     }
 
     async fn unload_after(&self, idle: Duration, report: impl Fn(Option<Result<()>>)) {
+        let mut failed_at: Option<Instant> = None;
         loop {
-            match tokio::time::timeout(idle / 20, self.work.notified()).await {
-                Ok(()) => {
-                    report(None);
-                    report(Some(self.start_backend().await));
-                }
-                Err(_) => self.unload_if_idle(idle).await,
+            let has_new_work = tokio::time::timeout(idle / 20, self.work.notified())
+                .await
+                .is_ok();
+            let retry = failed_at.is_some_and(|at| at.elapsed() >= idle)
+                && matches!(*self.engine(), EngineState::Unloaded)
+                && self.has_work();
+            if !has_new_work && !retry {
+                self.unload_if_idle(idle).await;
+                continue;
             }
+            report(None);
+            let started = self.start_backend().await;
+            failed_at = started.is_err().then(Instant::now);
+            if started.is_err() {
+                let mut engine = self.engine();
+                if matches!(*engine, EngineState::Stopped) {
+                    *engine = EngineState::Unloaded; // so that the next job tries again
+                }
+            }
+            report(Some(started));
         }
     }
 
@@ -469,10 +491,18 @@ impl App {
     /// the tablet stay as they are: only [`App::set_watch_folder`] and [`App::set_tablet`] change
     /// them, and `settings` may be older than their last change.
     pub async fn set_settings(&self, settings: Settings) -> Result<()> {
-        let _starting = self.starting.lock().await;
         let backend_changed = settings.backend != self.settings().backend;
+        // Only then, as loading a model holds this for up to two minutes.
+        let _starting = match backend_changed {
+            true => Some(self.starting.lock().await),
+            false => None,
+        };
         self.update_settings(|current| {
             *current = Settings {
+                backend: match backend_changed {
+                    true => settings.backend,
+                    false => current.backend.take(),
+                },
                 watch_dir: current.watch_dir.take(),
                 notes_seen: current.notes_seen,
                 tablet: current.tablet.take(),
@@ -513,11 +543,11 @@ impl App {
                 }
                 let [model, mmproj] = &tier.info().files;
                 let server = ManagedServer::start(&ServerConfig {
-                    llama_dir: self.paths.resource_dir.join("llama"),
+                    llama_dir: self.llama_dir(),
                     model: model.path(&models_dir),
                     mmproj: mmproj.path(&models_dir),
                     log_file: self.paths.log_file.clone(),
-                    pid_file: self.paths.data_dir.join("llama-server.pid"),
+                    pid_file: self.pid_file(),
                 })
                 .await?;
                 let ocr = server.backend().clone();
@@ -585,6 +615,14 @@ impl App {
         self.paths.data_dir.join("models")
     }
 
+    fn llama_dir(&self) -> PathBuf {
+        self.paths.resource_dir.join("llama")
+    }
+
+    fn pid_file(&self) -> PathBuf {
+        self.paths.data_dir.join("llama-server.pid")
+    }
+
     fn pdfium_dir(&self) -> PathBuf {
         self.paths.resource_dir.join("pdfium")
     }
@@ -643,6 +681,7 @@ fn render_px(backend: &Backend) -> u32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -730,7 +769,7 @@ pub(crate) mod tests {
         let report = |start: Option<Result<()>>| lock(&starts).push(start.map(|r| r.is_ok()));
         tokio::select! {
             () = app.unload_after(Duration::from_millis(200), report) => {}
-            () = test => {}
+            done = tokio::time::timeout(Duration::from_secs(30), test) => done.unwrap(),
         }
         starts.into_inner().unwrap()
     }
@@ -760,6 +799,48 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!(starts, [None, Some(true), None, Some(true)]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_to_start_is_tried_again() {
+        let mut env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let pdf = env.pdf();
+        let (app, updates) = (&env.app, &mut env.updates);
+        let use_backend = |backend| app.update_settings(|s| s.backend = Some(backend)).unwrap();
+        let failures = AtomicUsize::new(0);
+        let report = |start: Option<Result<()>>| {
+            if let Some(Err(_)) = start {
+                failures.fetch_add(1, Ordering::SeqCst);
+                use_backend(ollama()); // works the next time
+            }
+        };
+        let test = async {
+            until_unloaded(app).await;
+            use_backend(Backend::Managed(Tier::Light)); // not downloaded
+            app.add_file(pdf).unwrap();
+            while !updates.recv().await.unwrap().is_finished() {}
+        };
+        tokio::select! {
+            () = app.unload_after(Duration::from_millis(200), report) => {}
+            done = tokio::time::timeout(Duration::from_secs(30), test) => done.unwrap(),
+        }
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_while_a_model_starts() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let _starting = env.app.starting.lock().await;
+        let settings = Settings {
+            keep_running: Some(true),
+            ..env.app.settings()
+        };
+        let saving = env.app.set_settings(settings.clone());
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, saving).await.unwrap().unwrap();
+        assert_eq!(env.app.settings(), settings);
     }
 
     #[tokio::test]

@@ -244,10 +244,20 @@ pub async fn set_settings(
     app: State<'_, App>,
     settings: Settings,
 ) -> Result<()> {
-    // Before saving, so that a hidden app always has its icon.
-    tray::show_icon(&handle, settings.keep_running == Some(true))
-        .map_err(|e| Error::new(format!("could not show the icon: {e}"), false))?;
-    Ok(app.set_settings(settings).await?)
+    let show_icon = |show| {
+        tray::show_icon(&handle, show)
+            .map_err(|e| Error::new(format!("could not show the icon: {e}"), false))
+    };
+    // Shown before saving and removed after, so that a hidden app always has its icon.
+    let keep_running = settings.keep_running == Some(true);
+    if keep_running {
+        show_icon(true)?;
+    }
+    app.set_settings(settings).await?;
+    if !keep_running {
+        show_icon(false)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

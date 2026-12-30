@@ -3,6 +3,8 @@
 //!
 //! Some Linux desktops don't show such icons. There, starting the app again brings the window back.
 
+use std::time::Duration;
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, Window};
@@ -12,6 +14,8 @@ use crate::settings::Settings;
 
 const ID: &str = "tray";
 const WINDOW: &str = "main";
+/// How long macOS takes to leave full screen, with some room.
+const LEAVE_FULL_SCREEN: Duration = Duration::from_millis(1500);
 /// Sent when the window is closed before the user has chosen whether that quits the app.
 pub const ASK_KEEP_RUNNING: &str = "ask-keep-running";
 
@@ -91,14 +95,27 @@ pub fn closes(window: &Window) -> bool {
     let close = Close::with(&window.state::<App>().settings());
     match close {
         Close::Quit => return true,
-        Close::Hide => {
-            let _ = window.hide();
-        }
+        Close::Hide => hide(window),
         Close::Ask => {
+            open_window(window.app_handle()); // it may be minimized
             let _ = window.emit(ASK_KEEP_RUNNING, ());
         }
     }
     false
+}
+
+fn hide(window: &Window) {
+    if !cfg!(target_os = "macos") || !window.is_fullscreen().unwrap_or(false) {
+        let _ = window.hide();
+        return;
+    }
+    // macOS leaves a black screen if a window is hidden in full screen. Leaving that is animated.
+    let _ = window.set_fullscreen(false);
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LEAVE_FULL_SCREEN);
+        let _ = window.hide();
+    });
 }
 
 #[cfg(test)]

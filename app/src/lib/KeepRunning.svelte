@@ -17,14 +17,20 @@
     return () => unlisten.then((stop) => stop());
   });
 
-  async function answer(keepRunning: boolean) {
+  async function keepRunning() {
     try {
-      await updateSettings({ keep_running: keepRunning });
+      await updateSettings({ keep_running: true });
       asking = false;
-      await getCurrentWindow().close(); // now hides the window or quits
+      await getCurrentWindow().close(); // now hides the window
     } catch (e) {
       error = friendly(e);
     }
+  }
+
+  async function quit() {
+    // If this can't be saved, the app asks again next time.
+    await updateSettings({ keep_running: false }).catch(() => {});
+    await getCurrentWindow().destroy();
   }
 </script>
 
@@ -34,8 +40,8 @@
     message={error ??
       "Scriblume can keep running without its window, so new and changed notes in your watch folder are still converted. Its icon in the menu bar or system tray opens the window again, or quits. You can change this in Settings."}
     buttons={[
-      { label: "Quit", onclick: () => answer(false) },
-      { label: "Keep running", primary: true, onclick: () => answer(true) },
+      { label: "Quit", onclick: quit },
+      { label: "Keep running", primary: true, onclick: keepRunning },
     ]}
     oncancel={() => (asking = false)}
   />
