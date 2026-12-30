@@ -16,6 +16,7 @@ use crate::jobs::{Job, JobError};
 use crate::models::{Progress, Tier};
 use crate::settings::{Backend, Settings};
 use crate::tablet::{Found, Sync};
+use crate::tray;
 use crate::watch::Scan;
 
 /// Sent with each model download's progress.
@@ -27,6 +28,8 @@ pub const UPDATE_PROGRESS: &str = "update-progress";
 
 /// Sent when a check of the watch folder added or removed jobs, or failed.
 pub const WATCH_SCANNED: &str = "watch-scanned";
+/// Sent when an unloaded model is started for new work, and when that has succeeded or failed.
+pub const MODEL_STARTING: &str = "model-starting";
 /// Sent with the result of each regular check of the tablet.
 pub const TABLET_SYNCED: &str = "tablet-synced";
 
@@ -62,7 +65,7 @@ impl Error {
 }
 
 /// Appends a timestamped line to the log file. A log that can't be written is skipped.
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     if let Some(path) = LOG_FILE.get()
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
@@ -112,13 +115,29 @@ pub fn report_sync(handle: &AppHandle, sync: &Sync, new_errors: bool) {
     let _ = handle.emit(TABLET_SYNCED, sync);
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct ModelStarting {
+    starting: bool,
+    error: Option<String>,
+}
+
+/// Tells the UI that an unloaded model is being started, or how that went.
+pub fn report_start(handle: &AppHandle, start: Option<Result<(), AppError>>) {
+    let starting = start.is_none();
+    let error = start.and_then(|result| result.err()).map(|e| e.to_string());
+    if let Some(message) = &error {
+        log(message);
+    }
+    let _ = handle.emit(MODEL_STARTING, ModelStarting { starting, error });
+}
+
 fn log_sync(sync: &Sync) {
     for message in &sync.errors {
         log(&format!("tablet: {message}"));
     }
 }
 
-type Result<T> = std::result::Result<T, Error>;
+type Result<T, E = Error> = std::result::Result<T, E>;
 
 // Setup
 
@@ -220,7 +239,14 @@ pub async fn get_settings(app: State<'_, App>) -> Result<Settings> {
 }
 
 #[tauri::command]
-pub async fn set_settings(app: State<'_, App>, settings: Settings) -> Result<()> {
+pub async fn set_settings(
+    handle: AppHandle,
+    app: State<'_, App>,
+    settings: Settings,
+) -> Result<()> {
+    // Before saving, so that a hidden app always has its icon.
+    tray::show_icon(&handle, settings.keep_running == Some(true))
+        .map_err(|e| Error::new(format!("could not show the icon: {e}"), false))?;
     Ok(app.set_settings(settings).await?)
 }
 

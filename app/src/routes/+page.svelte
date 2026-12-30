@@ -6,6 +6,7 @@
   import { engine } from "#lib/engine.svelte.ts";
   import { friendly } from "#lib/errors.ts";
   import { jobs } from "#lib/jobs.svelte.ts";
+  import KeepRunning from "#lib/KeepRunning.svelte";
   import Queue from "#lib/Queue.svelte";
   import Review from "#lib/Review.svelte";
   import Settings from "#lib/Settings.svelte";
@@ -32,6 +33,7 @@
   onMount(async () => {
     try {
       await jobs.init();
+      await engine.init();
       const settings = await getSettings();
       if (settings.check_updates) updates.check(true);
       if (settings.backend) {
@@ -45,6 +47,8 @@
     }
   });
 </script>
+
+<KeepRunning />
 
 {#if error}
   <div class="banner error" role="alert"><span>{error}</span></div>

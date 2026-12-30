@@ -169,6 +169,17 @@
           <button onclick={() => watchFolder(null, false)} disabled={savingFolder}>Stop watching</button>
         {/if}
       </div>
+      <label>
+        <input
+          type="checkbox"
+          checked={settings.keep_running === true}
+          onchange={(e) => update({ keep_running: e.currentTarget.checked })}
+        />
+        Keep running when I close the window
+      </label>
+      <p class="muted">
+        New notes are still converted then. The icon in the menu bar or system tray opens the window again, or quits.
+      </p>
     </section>
 
     <Tablet {settings} onChanged={(changed) => (settings = changed)} bind:asking={askingTablet} />

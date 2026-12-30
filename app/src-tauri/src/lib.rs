@@ -9,18 +9,25 @@ pub mod postprocess;
 pub mod settings;
 pub mod source;
 pub mod tablet;
+pub mod tray;
 pub mod watch;
 
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::app::{App, Paths};
 use crate::jobs::Job;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Two copies would work on the same files. macOS allows only one by itself. Must come first.
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|handle, _, _| {
+        tray::open_window(handle)
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -49,7 +56,25 @@ pub fn run() {
                 app.sync_regularly(|sync, new| commands::report_sync(&handle, sync, new))
                     .await;
             });
+            let handle = tauri_app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let app = handle.state::<App>();
+                app.unload_when_idle(|start| commands::report_start(&handle, start))
+                    .await;
+            });
+            if tauri_app.state::<App>().settings().keep_running == Some(true)
+                && let Err(e) = tray::show_icon(tauri_app.handle(), true)
+            {
+                commands::log(&format!("menu bar icon: {e}"));
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && !tray::closes(window)
+            {
+                api.prevent_close();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_setup_state,
@@ -80,12 +105,16 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|handle, event| {
+        .run(|handle, event| match event {
             // Managed state isn't dropped on exit, so stop llama-server here.
-            if let RunEvent::Exit = event
-                && let Some(app) = handle.try_state::<App>()
-            {
-                app.stop_backend();
+            RunEvent::Exit => {
+                if let Some(app) = handle.try_state::<App>() {
+                    app.stop_backend();
+                }
             }
+            // A click on the Dock icon, or opening the app again.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => tray::open_window(handle),
+            _ => {}
         });
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Draw the 1024x1024 app icon: a page whose handwriting turns into typed lines as a scan beam passes.
+The macOS menu bar gets a simple version in one colour.
 
 Needs Pillow. Regenerate the icon set afterwards with Tauri's icon command:
-    python3 scripts/make-icon.py src-tauri/icons/app-icon.png
+    python3 scripts/make-icon.py src-tauri/icons/app-icon.png src-tauri/icons/menu-bar.png
     npx tauri icon src-tauri/icons/app-icon.png
     cd src-tauri/icons && rm -rf android ios Square*Logo.png StoreLogo.png 64x64.png  # desktop only
 """
@@ -67,3 +68,18 @@ d = ImageDraw.Draw(img)
 d.rounded_rectangle([px0 - 40 * S, beam_y - 7 * S, px1 + 40 * S, beam_y + 7 * S], 7 * S, fill=(120, 235, 255, 255))
 
 img.resize((1024, 1024), Image.LANCZOS).save(sys.argv[1])
+
+# menu bar: a black page with see-through lines and the beam, 22 points at 2x
+T = 44 * 8
+menu = Image.new("L", (T, T), 0)
+d = ImageDraw.Draw(menu)
+u = T / 22
+d.rounded_rectangle([5 * u, 2 * u, 17 * u, 20 * u], 2 * u, fill=255)
+d.rounded_rectangle([7.5 * u, 5 * u, 14.5 * u, 6.4 * u], 0.7 * u, fill=0)
+d.rectangle([4 * u, 8.6 * u, 18 * u, 12.4 * u], fill=0)
+d.rounded_rectangle([2 * u, 9.7 * u, 20 * u, 11.3 * u], 0.8 * u, fill=255)
+for y, end in ((14.4, 14.5), (17, 12)):
+    d.rounded_rectangle([7.5 * u, y * u, end * u, (y + 1.4) * u], 0.7 * u, fill=0)
+icon = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
+icon.putalpha(menu.resize((44, 44), Image.LANCZOS))
+icon.save(sys.argv[2])

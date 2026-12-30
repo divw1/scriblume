@@ -28,6 +28,8 @@ export interface Settings {
   frontmatter: boolean;
   /** Look for a new version of the app when it starts. */
   check_updates: boolean;
+  /** Closing the window keeps the app running. `null` until the user has chosen. */
+  keep_running: boolean | null;
 }
 
 export type Detection = "NotRunning" | "NoSuitableModel" | { Found: string };
@@ -221,6 +223,16 @@ export const onJobUpdated = (handler: (job: Job) => void): Promise<UnlistenFn> =
 /** `total` is 0 if the server doesn't say how big the update is. */
 export const onUpdateProgress = (handler: (progress: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("update-progress", (event) => handler(event.payload));
+
+/** Sent when an unloaded model is started for new work, and when that has succeeded or failed. */
+export const onModelStarting = (
+  handler: (state: { starting: boolean; error: string | null }) => void,
+): Promise<UnlistenFn> =>
+  listen<{ starting: boolean; error: string | null }>("model-starting", (event) => handler(event.payload));
+
+/** Sent when the window is closed before the user has chosen whether that quits the app. */
+export const onAskKeepRunning = (handler: () => void): Promise<UnlistenFn> =>
+  listen("ask-keep-running", () => handler());
 
 export interface WatchScanned {
   /** Jobs were added or removed. */
