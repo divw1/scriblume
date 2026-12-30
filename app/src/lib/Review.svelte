@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { pageImage, pageText, savePageEdit, type Job } from "./api";
-  import Dialog, { type DialogButton } from "./Dialog.svelte";
+  import Dialog, { isDialogOpen, type DialogButton } from "./Dialog.svelte";
   import { friendly, isConflict } from "./errors";
   import { basename } from "./format";
   import { jobs } from "./jobs.svelte";
@@ -136,7 +136,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if (dialog) return;
+    if (isDialogOpen()) return;
     const mod = e.metaKey || e.ctrlKey;
     // In the text box, arrows and Page Up/Down move the cursor, as usual.
     const paging = !(e.target instanceof HTMLTextAreaElement) && !mod && !e.altKey;

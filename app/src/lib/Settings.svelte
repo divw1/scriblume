@@ -12,7 +12,7 @@
     type Backend,
     type Settings,
   } from "./api";
-  import Dialog from "./Dialog.svelte";
+  import Dialog, { isDialogOpen } from "./Dialog.svelte";
   import { friendly } from "./errors";
   import Tablet from "./Tablet.svelte";
   import UpdateOffer from "./UpdateOffer.svelte";
@@ -26,8 +26,6 @@
   /** A folder just chosen that holds notes, while asking whether to convert those. */
   let chosen = $state<{ dir: string; count: number } | null>(null);
   let savingFolder = $state(false);
-  /** The tablet section shows its own question. */
-  let askingTablet = $state(false);
 
   onMount(async () => {
     try {
@@ -97,7 +95,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && !chosen && !askingTablet && onClose()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && !isDialogOpen() && onClose()} />
 
 <main>
   <header>
@@ -169,9 +167,20 @@
           <button onclick={() => watchFolder(null, false)} disabled={savingFolder}>Stop watching</button>
         {/if}
       </div>
+      <label>
+        <input
+          type="checkbox"
+          checked={settings.keep_running === true}
+          onchange={(e) => update({ keep_running: e.currentTarget.checked })}
+        />
+        Keep running when I close the window
+      </label>
+      <p class="muted">
+        New notes are still converted then. The icon in the menu bar or system tray opens the window again, or quits.
+      </p>
     </section>
 
-    <Tablet {settings} onChanged={(changed) => (settings = changed)} bind:asking={askingTablet} />
+    <Tablet {settings} onChanged={(changed) => (settings = changed)} />
 
     <section class="card">
       <h2>Updates</h2>

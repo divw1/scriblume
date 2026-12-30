@@ -6,6 +6,7 @@
   import { engine } from "#lib/engine.svelte.ts";
   import { friendly } from "#lib/errors.ts";
   import { jobs } from "#lib/jobs.svelte.ts";
+  import KeepRunning from "#lib/KeepRunning.svelte";
   import Queue from "#lib/Queue.svelte";
   import Review from "#lib/Review.svelte";
   import Settings from "#lib/Settings.svelte";
@@ -21,6 +22,8 @@
 
   let screen = $state<Screen>({ name: "loading" });
   let error = $state<string | null>(null);
+  /** Goes up when a setting changes outside the Settings screen, which then loads them again. */
+  let settingsVersion = $state(0);
   let fromSettings = $derived(screen.name === "setup" && screen.fromSettings);
 
   /** A failed self-test may have left no model running, so start the saved one again. */
@@ -32,6 +35,7 @@
   onMount(async () => {
     try {
       await jobs.init();
+      await engine.init();
       const settings = await getSettings();
       if (settings.check_updates) updates.check(true);
       if (settings.backend) {
@@ -45,6 +49,8 @@
     }
   });
 </script>
+
+<KeepRunning onChosen={() => settingsVersion++} />
 
 {#if error}
   <div class="banner error" role="alert"><span>{error}</span></div>
@@ -61,8 +67,10 @@
 {:else if screen.name === "review"}
   <Review jobId={screen.id} onClose={() => (screen = { name: "queue" })} />
 {:else if screen.name === "settings"}
-  <Settings
-    onClose={() => (screen = { name: "queue" })}
-    onChangeModel={() => (screen = { name: "setup", fromSettings: true })}
-  />
+  {#key settingsVersion}
+    <Settings
+      onClose={() => (screen = { name: "queue" })}
+      onChangeModel={() => (screen = { name: "setup", fromSettings: true })}
+    />
+  {/key}
 {/if}

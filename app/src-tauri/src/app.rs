@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -20,6 +21,10 @@ use crate::settings::{Backend, Settings, SettingsError};
 use crate::source::{Renderer, SourceError};
 use crate::tablet::{Sync, TabletError};
 use crate::watch::{Record, WatchError};
+
+/// How long the model stays loaded without work. Longer than the time between two checks of the
+/// tablet, so it isn't loaded again for every note while someone is writing.
+const UNLOAD_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Where the app keeps its files.
 pub struct Paths {
@@ -92,8 +97,28 @@ pub struct TierState {
 /// the server.
 struct Engine {
     backend: Backend,
+    /// When a job last changed or was added.
+    last_active: Arc<Mutex<Instant>>,
     worker: Worker,
     _server: Option<ManagedServer>,
+}
+
+/// Whether there is an engine.
+enum EngineState {
+    /// Not started yet, stopped, or being started.
+    Stopped,
+    /// Unloaded because there was no work. The next job starts it again.
+    Unloaded,
+    Running(Box<Engine>),
+}
+
+impl EngineState {
+    fn running(&self) -> Option<&Engine> {
+        match self {
+            Self::Running(engine) => Some(engine),
+            _ => None,
+        }
+    }
 }
 
 pub struct App {
@@ -102,7 +127,9 @@ pub struct App {
     settings: Mutex<Settings>,
     pub(crate) store: Arc<JobStore>,
     notify: Arc<Notify>,
-    engine: Mutex<Option<Engine>>,
+    engine: Mutex<EngineState>,
+    /// Wakes [`App::unload_when_idle`] to start an unloaded engine.
+    work: tokio::sync::Notify,
     /// Held while a backend starts or the backend setting changes, so two starts can't run
     /// two servers and a start can't bring back a backend just switched away from.
     starting: tokio::sync::Mutex<()>,
@@ -161,7 +188,8 @@ impl App {
             paths,
             ollama_url: ollama_url.into(),
             notify,
-            engine: Mutex::new(None),
+            engine: Mutex::new(EngineState::Stopped),
+            work: tokio::sync::Notify::new(),
             starting: tokio::sync::Mutex::new(()),
             downloading: tokio::sync::Mutex::new(()),
         })
@@ -226,7 +254,11 @@ impl App {
     pub async fn start_backend(&self) -> Result<()> {
         let _starting = self.starting.lock().await;
         let backend = self.settings().backend.ok_or(AppError::NotSetUp)?;
-        if self.engine().as_ref().is_some_and(|e| e.backend == backend) {
+        if self
+            .engine()
+            .running()
+            .is_some_and(|e| e.backend == backend)
+        {
             return Ok(());
         }
         self.start_and_run(backend).await
@@ -235,8 +267,67 @@ impl App {
     /// Stops the worker and the managed server, if running. Jobs resume on the next start.
     pub fn stop_backend(&self) {
         // Taken out first, so the server isn't stopped under the lock.
-        let engine = self.engine().take();
+        let engine = std::mem::replace(&mut *self.engine(), EngineState::Stopped);
         drop(engine);
+    }
+
+    /// Like `stop_backend`, for when the app quits: also stops a server that is still starting,
+    /// which nothing else would.
+    pub fn shut_down(&self) {
+        self.stop_backend();
+        backend::stop_orphan(&self.pid_file(), &self.llama_dir());
+    }
+
+    /// Unloads the model once there has been no work for a while, as it takes up gigabytes of
+    /// memory, and starts it again for the next job. If that fails, it tries again after the same
+    /// time, or for the job after. Runs for as long as the app does. `report` is called when a start
+    /// begins, with `None`, and with its result.
+    pub async fn unload_when_idle(&self, report: impl Fn(Option<Result<()>>)) {
+        self.unload_after(UNLOAD_AFTER, report).await
+    }
+
+    async fn unload_after(&self, idle: Duration, report: impl Fn(Option<Result<()>>)) {
+        let mut failed_at: Option<Instant> = None;
+        loop {
+            let has_new_work = tokio::time::timeout(idle / 20, self.work.notified())
+                .await
+                .is_ok();
+            let retry = failed_at.is_some_and(|at| at.elapsed() >= idle)
+                && matches!(*self.engine(), EngineState::Unloaded)
+                && self.has_work();
+            if !has_new_work && !retry {
+                self.unload_if_idle(idle).await;
+                continue;
+            }
+            report(None);
+            let started = self.start_backend().await;
+            failed_at = started.is_err().then(Instant::now);
+            report(Some(started));
+        }
+    }
+
+    async fn unload_if_idle(&self, idle: Duration) {
+        let _starting = self.starting.lock().await;
+        let unloaded = {
+            // Held while looking for jobs: one added meanwhile finds the engine unloaded.
+            let mut engine = self.engine();
+            let is_idle = engine
+                .running()
+                .is_some_and(|e| lock(&e.last_active).elapsed() >= idle);
+            if !is_idle || self.has_work() {
+                return;
+            }
+            std::mem::replace(&mut *engine, EngineState::Unloaded)
+        };
+        drop(unloaded); // not under the lock, as stopping the server takes a moment
+    }
+
+    /// Whether a job is being processed or waiting. If that can't be told, it counts as work.
+    fn has_work(&self) -> bool {
+        let is_open = |job: &Job| !job.is_finished() && job.paused.is_none();
+        self.store
+            .list()
+            .map_or(true, |jobs| jobs.iter().any(is_open))
     }
 
     /// Stops the backend and keeps it from starting again until `install` returns, so an
@@ -310,8 +401,13 @@ impl App {
 
     /// Queues a new job. Without an engine, the worker does so when it starts.
     pub(crate) fn enqueue(&self, id: &str) -> Result<()> {
-        if let Some(engine) = self.engine().as_ref() {
-            engine.worker.resume(id)?;
+        match &*self.engine() {
+            EngineState::Running(engine) => {
+                *lock(&engine.last_active) = Instant::now();
+                engine.worker.resume(id)?;
+            }
+            EngineState::Unloaded => self.work.notify_one(),
+            EngineState::Stopped => {}
         }
         Ok(())
     }
@@ -372,9 +468,10 @@ impl App {
     }
 
     pub fn resume_job(&self, id: &str) -> Result<()> {
-        let engine = self.engine();
-        let engine = engine.as_ref().ok_or(AppError::NotRunning)?;
-        Ok(engine.worker.resume(id)?)
+        if matches!(*self.engine(), EngineState::Stopped) {
+            return Err(AppError::NotRunning);
+        }
+        self.enqueue(id)
     }
 
     // Settings
@@ -388,10 +485,18 @@ impl App {
     /// the tablet stay as they are: only [`App::set_watch_folder`] and [`App::set_tablet`] change
     /// them, and `settings` may be older than their last change.
     pub async fn set_settings(&self, settings: Settings) -> Result<()> {
-        let _starting = self.starting.lock().await;
         let backend_changed = settings.backend != self.settings().backend;
+        // Only then, as loading a model holds this for up to two minutes.
+        let _starting = match backend_changed {
+            true => Some(self.starting.lock().await),
+            false => None,
+        };
         self.update_settings(|current| {
             *current = Settings {
+                backend: match backend_changed {
+                    true => settings.backend,
+                    false => current.backend.take(),
+                },
                 watch_dir: current.watch_dir.take(),
                 notes_seen: current.notes_seen,
                 tablet: current.tablet.take(),
@@ -418,9 +523,16 @@ impl App {
     // Internals
 
     async fn start_and_run(&self, backend: Backend) -> Result<()> {
+        let was_unloaded = matches!(*self.engine(), EngineState::Unloaded);
         self.stop_backend();
-        let (server, ocr) = self.start(&backend).await?;
-        self.run(backend, server, ocr)
+        let started = match self.start(&backend).await {
+            Ok((server, ocr)) => self.run(backend, server, ocr),
+            Err(e) => Err(e),
+        };
+        if started.is_err() && was_unloaded {
+            *self.engine() = EngineState::Unloaded; // so that the next job tries again
+        }
+        started
     }
 
     async fn start(&self, backend: &Backend) -> Result<(Option<ManagedServer>, backend::Backend)> {
@@ -432,11 +544,11 @@ impl App {
                 }
                 let [model, mmproj] = &tier.info().files;
                 let server = ManagedServer::start(&ServerConfig {
-                    llama_dir: self.paths.resource_dir.join("llama"),
+                    llama_dir: self.llama_dir(),
                     model: model.path(&models_dir),
                     mmproj: mmproj.path(&models_dir),
                     log_file: self.paths.log_file.clone(),
-                    pid_file: self.paths.data_dir.join("llama-server.pid"),
+                    pid_file: self.pid_file(),
                 })
                 .await?;
                 let ocr = server.backend().clone();
@@ -458,6 +570,8 @@ impl App {
     ) -> Result<()> {
         let notify = self.notify.clone();
         let (watched, store) = (self.watched.clone(), self.store.clone());
+        let last_active = Arc::new(Mutex::new(Instant::now()));
+        let active = last_active.clone();
         // Under the lock, so a job added meanwhile is either listed by the new worker or sees
         // it and queues itself (twice is harmless: a finished job is skipped).
         let mut engine = self.engine();
@@ -466,6 +580,7 @@ impl App {
             Renderer::new(self.pdfium_dir())?,
             Arc::new(ocr),
             Box::new(move |job| {
+                *lock(&active) = Instant::now();
                 if job.is_finished() {
                     // If this fails, the file's next version gets a new file: nothing is lost.
                     let _ = watched.finished(&store, job);
@@ -473,11 +588,12 @@ impl App {
                 notify(job)
             }),
         )?;
-        *engine = Some(Engine {
+        *engine = EngineState::Running(Box::new(Engine {
             backend,
+            last_active,
             worker,
             _server: server,
-        });
+        }));
         let _ = self.wake.send(());
         Ok(())
     }
@@ -492,12 +608,20 @@ impl App {
         Ok(())
     }
 
-    fn engine(&self) -> MutexGuard<'_, Option<Engine>> {
+    fn engine(&self) -> MutexGuard<'_, EngineState> {
         lock(&self.engine)
     }
 
     fn models_dir(&self) -> PathBuf {
         self.paths.data_dir.join("models")
+    }
+
+    fn llama_dir(&self) -> PathBuf {
+        self.paths.resource_dir.join("llama")
+    }
+
+    fn pid_file(&self) -> PathBuf {
+        self.paths.data_dir.join("llama-server.pid")
     }
 
     fn pdfium_dir(&self) -> PathBuf {
@@ -558,6 +682,7 @@ fn render_px(backend: &Backend) -> u32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -639,6 +764,119 @@ pub(crate) mod tests {
         }
     }
 
+    /// Runs `unload_after` with a short time beside `test`, and returns the starts it reported.
+    async fn while_unloading(app: &App, test: impl Future<Output = ()>) -> Vec<Option<bool>> {
+        let starts = Mutex::new(Vec::new());
+        let report = |start: Option<Result<()>>| lock(&starts).push(start.map(|r| r.is_ok()));
+        tokio::select! {
+            () = app.unload_after(Duration::from_millis(200), report) => {}
+            done = tokio::time::timeout(Duration::from_secs(30), test) => done.unwrap(),
+        }
+        starts.into_inner().unwrap()
+    }
+
+    async fn until_unloaded(app: &App) {
+        let unloaded = async {
+            while !matches!(*app.engine(), EngineState::Unloaded) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, unloaded).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_model_is_unloaded_and_started_for_the_next_job() {
+        let mut env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let pdf = env.pdf();
+        let (app, updates) = (&env.app, &mut env.updates);
+        let starts = while_unloading(app, async {
+            for _ in 0..2 {
+                until_unloaded(app).await;
+                app.add_file(pdf.clone()).unwrap();
+                while !updates.recv().await.unwrap().is_finished() {}
+            }
+        })
+        .await;
+        assert_eq!(starts, [None, Some(true), None, Some(true)]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_to_start_is_tried_again() {
+        let mut env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let pdf = env.pdf();
+        let (app, updates) = (&env.app, &mut env.updates);
+        let use_backend = |backend| app.update_settings(|s| s.backend = Some(backend)).unwrap();
+        let failures = AtomicUsize::new(0);
+        let report = |start: Option<Result<()>>| {
+            if let Some(Err(_)) = start {
+                failures.fetch_add(1, Ordering::SeqCst);
+                use_backend(ollama()); // works the next time
+            }
+        };
+        let test = async {
+            until_unloaded(app).await;
+            use_backend(Backend::Managed(Tier::Light)); // not downloaded
+            app.add_file(pdf).unwrap();
+            while !updates.recv().await.unwrap().is_finished() {}
+        };
+        tokio::select! {
+            () = app.unload_after(Duration::from_millis(200), report) => {}
+            done = tokio::time::timeout(Duration::from_secs(30), test) => done.unwrap(),
+        }
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_by_hand_leaves_the_model_unloaded() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        env.app.unload_if_idle(Duration::ZERO).await;
+        let not_downloaded = Some(Backend::Managed(Tier::Light));
+        env.app
+            .update_settings(|settings| settings.backend = not_downloaded)
+            .unwrap();
+        env.app.start_backend().await.unwrap_err();
+        assert!(matches!(*env.app.engine(), EngineState::Unloaded));
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_while_a_model_starts() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        let _starting = env.app.starting.lock().await;
+        let settings = Settings {
+            keep_running: Some(true),
+            ..env.app.settings()
+        };
+        let saving = env.app.set_settings(settings.clone());
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, saving).await.unwrap().unwrap();
+        assert_eq!(env.app.settings(), settings);
+    }
+
+    #[tokio::test]
+    async fn a_model_with_work_or_that_never_ran_is_not_unloaded() {
+        let env = Env::new("Text.").await;
+        env.app.unload_if_idle(Duration::ZERO).await;
+        assert!(matches!(*env.app.engine(), EngineState::Stopped));
+
+        // A job the worker doesn't know about stays unfinished.
+        env.app.self_test(ollama()).await.unwrap();
+        let job = env.app.create_and_record(env.pdf()).unwrap();
+        env.app.unload_if_idle(Duration::ZERO).await;
+        assert!(env.app.engine().running().is_some());
+        env.app.store.remove(&job.id).unwrap();
+        env.app.unload_if_idle(Duration::from_secs(60)).await;
+        assert!(env.app.engine().running().is_some(), "not idle for long");
+        env.app.unload_if_idle(Duration::ZERO).await;
+        assert!(matches!(*env.app.engine(), EngineState::Unloaded));
+        env.app.stop_backend(); // as when quitting
+        assert!(matches!(*env.app.engine(), EngineState::Stopped));
+    }
+
     #[tokio::test]
     async fn a_passing_self_test_saves_the_backend_and_runs_jobs() {
         let mut env = Env::new("Sample text.").await;
@@ -671,7 +909,7 @@ pub(crate) mod tests {
         env.app.self_test(ollama()).await.unwrap();
         env.app
             .with_backend_stopped(|| {
-                assert!(env.app.engine().is_none());
+                assert!(env.app.engine().running().is_none());
                 assert!(env.app.starting.try_lock().is_err(), "a start would wait");
             })
             .await;

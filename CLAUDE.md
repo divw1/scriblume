@@ -58,6 +58,9 @@ the one converted.
 notes to the watch folder, which does the rest. `tablet.json` keeps which versions were seen and where they were
 saved, so that only a note's own earlier version is replaced. The server is undocumented; its format is described in the module.
 
+`tray.rs` keeps the app running after its window is closed, if the user wants that (`keep_running` in the settings).
+`unload_when_idle` in `app.rs` stops the model after 10 minutes without work; the next job starts it again.
+
 `models.rs` holds the model catalogue and downloads, `settings.rs` the settings, `app.rs` the app state, and
 `commands.rs` the thin Tauri command layer.
 

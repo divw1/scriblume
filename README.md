@@ -73,6 +73,11 @@ To convert notes without adding them by hand, choose a **watch folder** in **Set
 syncs to. While the app is open it checks that folder every minute and converts new and changed files. If a folder holds
 a `.note` file and a PDF of the same name, only the `.note` file is converted.
 
+Scriblume can keep doing that after you close its window. It asks the first time, and you can change it in **Settings**.
+Its icon in the menu bar (macOS) or system tray (Windows, Linux) opens the window again, or quits. If your Linux desktop
+doesn't show such icons, start Scriblume again to get the window back. After 10 minutes without work, the app unloads
+the model from memory and loads it again for the next note.
+
 Some writing tablets can show their files in a browser on the same Wi-Fi. Scriblume can copy new and changed notes from
 such a tablet to your watch folder by itself, without a cloud service. Turn on the tablet's file server, then enter the
 address it shows under **Sync from tablet** in **Settings**. The app checks the tablet every 5 minutes while both are on.

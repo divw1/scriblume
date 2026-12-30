@@ -37,6 +37,9 @@ pub struct Settings {
     pub frontmatter: bool,
     /// Look for a new version of the app when it starts.
     pub check_updates: bool,
+    /// Closing the window keeps the app running, with an icon in the menu bar or tray. `None`
+    /// until the user has chosen.
+    pub keep_running: Option<bool>,
 }
 
 impl Default for Settings {
@@ -50,6 +53,7 @@ impl Default for Settings {
             format: Format::Markdown,
             frontmatter: true,
             check_updates: true,
+            keep_running: None,
         }
     }
 }
@@ -125,6 +129,7 @@ mod tests {
                 format: Format::Text,
                 frontmatter: false,
                 check_updates: false,
+                keep_running: Some(true),
             },
             Settings {
                 backend: Some(Backend::Ollama {
