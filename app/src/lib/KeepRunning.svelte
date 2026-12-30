@@ -6,6 +6,9 @@
   import Dialog from "./Dialog.svelte";
   import { friendly } from "./errors";
 
+  /** `onChosen` is called once the choice is saved. */
+  let { onChosen }: { onChosen: () => void } = $props();
+
   let asking = $state(false);
   let error = $state<string | null>(null);
 
@@ -21,6 +24,7 @@
     try {
       await updateSettings({ keep_running: true });
       asking = false;
+      onChosen();
       await getCurrentWindow().close(); // now hides the window
     } catch (e) {
       error = friendly(e);

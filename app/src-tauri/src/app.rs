@@ -302,12 +302,6 @@ impl App {
             report(None);
             let started = self.start_backend().await;
             failed_at = started.is_err().then(Instant::now);
-            if started.is_err() {
-                let mut engine = self.engine();
-                if matches!(*engine, EngineState::Stopped) {
-                    *engine = EngineState::Unloaded; // so that the next job tries again
-                }
-            }
             report(Some(started));
         }
     }
@@ -529,9 +523,16 @@ impl App {
     // Internals
 
     async fn start_and_run(&self, backend: Backend) -> Result<()> {
+        let was_unloaded = matches!(*self.engine(), EngineState::Unloaded);
         self.stop_backend();
-        let (server, ocr) = self.start(&backend).await?;
-        self.run(backend, server, ocr)
+        let started = match self.start(&backend).await {
+            Ok((server, ocr)) => self.run(backend, server, ocr),
+            Err(e) => Err(e),
+        };
+        if started.is_err() && was_unloaded {
+            *self.engine() = EngineState::Unloaded; // so that the next job tries again
+        }
+        started
     }
 
     async fn start(&self, backend: &Backend) -> Result<(Option<ManagedServer>, backend::Backend)> {
@@ -826,6 +827,19 @@ pub(crate) mod tests {
             done = tokio::time::timeout(Duration::from_secs(30), test) => done.unwrap(),
         }
         assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_by_hand_leaves_the_model_unloaded() {
+        let env = Env::new("Text.").await;
+        env.app.self_test(ollama()).await.unwrap();
+        env.app.unload_if_idle(Duration::ZERO).await;
+        let not_downloaded = Some(Backend::Managed(Tier::Light));
+        env.app
+            .update_settings(|settings| settings.backend = not_downloaded)
+            .unwrap();
+        env.app.start_backend().await.unwrap_err();
+        assert!(matches!(*env.app.engine(), EngineState::Unloaded));
     }
 
     #[tokio::test]

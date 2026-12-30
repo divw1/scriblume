@@ -12,7 +12,7 @@
     type Backend,
     type Settings,
   } from "./api";
-  import Dialog from "./Dialog.svelte";
+  import Dialog, { isDialogOpen } from "./Dialog.svelte";
   import { friendly } from "./errors";
   import Tablet from "./Tablet.svelte";
   import UpdateOffer from "./UpdateOffer.svelte";
@@ -26,8 +26,6 @@
   /** A folder just chosen that holds notes, while asking whether to convert those. */
   let chosen = $state<{ dir: string; count: number } | null>(null);
   let savingFolder = $state(false);
-  /** The tablet section shows its own question. */
-  let askingTablet = $state(false);
 
   onMount(async () => {
     try {
@@ -97,7 +95,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && !chosen && !askingTablet && onClose()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && !isDialogOpen() && onClose()} />
 
 <main>
   <header>
@@ -182,7 +180,7 @@
       </p>
     </section>
 
-    <Tablet {settings} onChanged={(changed) => (settings = changed)} bind:asking={askingTablet} />
+    <Tablet {settings} onChanged={(changed) => (settings = changed)} />
 
     <section class="card">
       <h2>Updates</h2>

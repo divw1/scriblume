@@ -19,16 +19,15 @@
   let {
     settings,
     onChanged,
-    asking = $bindable(false),
   }: {
     settings: Settings;
     onChanged: (settings: Settings) => void;
-    /** Whether the question about existing notes is open. */
-    asking?: boolean;
   } = $props();
 
   // svelte-ignore state_referenced_locally
   let address = $state(settings.tablet ?? "");
+  /** Whether the question about existing notes is open. */
+  let asking = $state(false);
   /** The tablet that answered the last test. */
   let found = $state<FoundTablet | null>(null);
   let sync = $state<TabletSync | null>(null);

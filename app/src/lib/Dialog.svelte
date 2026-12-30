@@ -5,6 +5,9 @@
     primary?: boolean;
     onclick: () => void;
   }
+
+  /** Whether a question is open, which then gets the keys instead of the screen behind it. */
+  export const isDialogOpen = () => document.querySelector("dialog[open]") !== null;
 </script>
 
 <script lang="ts">
